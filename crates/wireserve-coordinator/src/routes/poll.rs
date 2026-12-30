@@ -358,6 +358,9 @@ async fn answer(
             v6: req.endpoint_addr_v6.as_deref(),
             lan: req.lan_addr.as_deref(),
             reflexive: req.reflexive_addr.as_deref(),
+            // Told to the admin only, so one that makes no sense is left out
+            // rather than failing the poll.
+            version: req.version.as_deref().filter(|v| wireserve_types::is_valid_version(v)),
         },
     )?;
 

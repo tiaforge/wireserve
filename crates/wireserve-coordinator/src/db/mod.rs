@@ -128,6 +128,7 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!("../../migrations/0027_always_sign_in.sql")),
         M::up(include_str!("../../migrations/0028_one_port_phone_relays.sql")),
         M::up(include_str!("../../migrations/0029_reflexive_responder.sql")),
+        M::up(include_str!("../../migrations/0030_agent_version.sql")),
     ])
 }
 
