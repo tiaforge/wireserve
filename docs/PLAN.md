@@ -6151,3 +6151,22 @@ terminator was stopped, its permit still in place, was not reached.
     terminated ones. CI's root-only tests are named by their new path,
     `platform::linux::nftables::tests::…`: under `--exact` the old one
     matched nothing, and had since #390.
+
+## M53 — the version each node runs
+
+An admin with more than a few nodes could not tell which still ran an old
+release: nothing said it. Decided with the user (2026-12-30): the
+coordinator only lists it, and upgrading stays something the admin does on
+the node. A coordinator that could make nodes install software would be
+trusted with root on all of them, which it is not today.
+
+395. **In the poll, kept in the database.** `PollRequest::version` is the
+    agent's own `CARGO_PKG_VERSION`. The other things a poll says about its
+    node (`dialable`, the capabilities) live in memory and lapse, since they
+    are acted on; this is only read, and matters most for a node that has
+    been off for weeks. So it is a column (`agent_version`), shown whatever
+    its age. An agent that says none clears it: it was put back to an older
+    release. Only an admin sees it (`AdminPeersResponse::versions`,
+    `node list`, `node show`). What the coordinator offers a node still goes
+    by `capabilities`, never by the version. A version that is not made of
+    what versions are made of is left out, not a failed poll.

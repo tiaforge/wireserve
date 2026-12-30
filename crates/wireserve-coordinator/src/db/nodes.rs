@@ -58,6 +58,10 @@ pub struct NodeRow {
     /// its own WireGuard port (PLAN.md M50): the node on the coordinator's
     /// host. At most one node has it; revoke and rejoin withdraw it.
     pub reflexive_responder: bool,
+    /// The version its agent said it runs in its last poll (PLAN.md M53).
+    /// Kept across a coordinator restart: a node that is off is the one most
+    /// easily forgotten when the others are upgraded.
+    pub agent_version: Option<String>,
 }
 
 #[cfg(test)]
@@ -88,6 +92,7 @@ impl NodeRow {
             exit_enabled: false,
             relay_slot: None,
             reflexive_responder: false,
+            agent_version: None,
         }
     }
 }
@@ -119,6 +124,7 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NodeRow> {
         exit_enabled: row.get("exit_enabled")?,
         relay_slot: row.get("relay_slot")?,
         reflexive_responder: row.get("reflexive_responder")?,
+        agent_version: row.get("agent_version")?,
     })
 }
 
@@ -332,6 +338,9 @@ pub struct EndpointUpdate<'a> {
     pub lan: Option<&'a str>,
     /// Same COALESCE treatment as `lan` — see `NodeRow::reflexive_addr`.
     pub reflexive: Option<&'a str>,
+    /// Written as it is, `None` included: an agent that says no version is
+    /// one put back to a release from before M53, not one that has no opinion.
+    pub version: Option<&'a str>,
 }
 
 pub fn update_poll_state(
@@ -345,8 +354,9 @@ pub fn update_poll_state(
          endpoint_addr_v4 = COALESCE(?4, endpoint_addr_v4), \
          endpoint_addr_v6 = COALESCE(?5, endpoint_addr_v6), \
          lan_addr = COALESCE(?6, lan_addr), \
-         reflexive_addr = COALESCE(?7, reflexive_addr) \
-         WHERE id = ?8",
+         reflexive_addr = COALESCE(?7, reflexive_addr), \
+         agent_version = ?8 \
+         WHERE id = ?9",
         rusqlite::params![
             now_str(),
             update.explicit,
@@ -355,6 +365,7 @@ pub fn update_poll_state(
             update.v6,
             update.lan,
             update.reflexive,
+            update.version,
             node_id
         ],
     )?;
@@ -442,7 +453,8 @@ pub fn reissue_join_token(
     let tx = conn.unchecked_transaction()?;
     tx.execute(
         "UPDATE nodes SET join_token_hash = ?1, join_token_used = 0, join_token_expires_at = ?2, \
-         bearer_token_hash = NULL, pubkey = NULL, transit_approved_at = NULL, reflexive_responder = 0 \
+         bearer_token_hash = NULL, pubkey = NULL, transit_approved_at = NULL, reflexive_responder = 0, \
+         agent_version = NULL \
          WHERE id = ?3",
         rusqlite::params![join_token_hash, join_token_expires_at, node_id],
     )
@@ -1119,6 +1131,7 @@ mod tests {
                 v6: None,
                 lan: None,
                 reflexive: None,
+                version: None,
             },
         )
         .unwrap();
@@ -1134,6 +1147,7 @@ mod tests {
                 v6: None,
                 lan: None,
                 reflexive: None,
+                version: None,
             },
         )
         .unwrap();
@@ -1223,6 +1237,7 @@ mod tests {
                 v6: Some("[2001:db8::1]:51820"),
                 lan: None,
                 reflexive: None,
+                version: None,
             },
         )
         .unwrap();
@@ -1328,6 +1343,7 @@ mod tests {
                 v6: Some("[2001:db8::1]:51820"),
                 lan: None,
                 reflexive: None,
+                version: None,
             },
         )
         .unwrap();
@@ -1377,6 +1393,7 @@ mod tests {
                 v6: Some("[2001:db8::1]:51820"),
                 lan: None,
                 reflexive: None,
+                version: None,
             },
         )
         .unwrap();

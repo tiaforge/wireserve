@@ -1211,6 +1211,7 @@ pub async fn list_peers(
         .iter()
         .filter_map(|n| Some((n.name.clone(), state.transit.dialable(n.pubkey.as_deref()?, state.config.online_threshold_secs)?)))
         .collect();
+    let versions = rows.iter().filter_map(|n| Some((n.name.clone(), n.agent_version.clone()?))).collect();
     let responder = rows.iter().find(|n| n.reflexive_responder);
     let reflexive_answering = responder
         .and_then(|n| n.pubkey.as_deref())
@@ -1228,5 +1229,6 @@ pub async fn list_peers(
         exit_offering,
         exit_devices,
         tags,
+        versions,
     }))
 }

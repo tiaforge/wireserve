@@ -200,6 +200,7 @@ mod tests {
             exit_enabled: false,
             relay_slot: None,
             reflexive_responder: false,
+            agent_version: None,
         }
     }
 

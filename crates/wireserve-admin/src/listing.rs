@@ -154,6 +154,12 @@ fn node_tags(resp: &AdminPeersResponse, name: &str) -> String {
     resp.tags.get(name).map_or_else(|| "-".to_string(), |t| list(t))
 }
 
+/// What its agent runs (PLAN.md M53), as it said itself: `-` for a device
+/// and for an agent too old to say.
+fn version(resp: &AdminPeersResponse, name: &str) -> String {
+    opt(resp.versions.get(name).map(String::as_str))
+}
+
 /// The address peers dial first: an operator's explicit one, else the one
 /// found over IPv4, else over IPv6.
 fn endpoint(p: &PeerInfo) -> String {
@@ -180,11 +186,12 @@ pub fn nodes(resp: &AdminPeersResponse, now: DateTime<Utc>) -> String {
                 transit(resp, &p.name).into(),
                 exit(resp, &p.name).into(),
                 node_tags(resp, &p.name),
+                version(resp, &p.name),
                 if stale(resp, &p.name) { "stale, run `device refresh`".into() } else { String::new() },
             ]
         })
         .collect();
-    let mut header = vec!["NODE", "ADDRESS", "ENDPOINT", "SEEN", "TRANSIT", "EXIT", "TAGS"];
+    let mut header = vec!["NODE", "ADDRESS", "ENDPOINT", "SEEN", "TRANSIT", "EXIT", "TAGS", "VERSION"];
     let mut rows = rows;
     if rows.iter().all(|r| r.last().is_some_and(String::is_empty)) {
         for r in &mut rows {
@@ -328,6 +335,7 @@ pub fn node(resp: &AdminPeersResponse, p: &PeerInfo, now: DateTime<Utc>) -> Stri
         ("exit", exit(resp, &p.name).into()),
         ("probe responder", responder(resp, &p.name).into()),
         ("tags", node_tags(resp, &p.name)),
+        ("version", version(resp, &p.name)),
         ("config", if stale(resp, &p.name) { "stale, run `device refresh`".into() } else { "-".into() }),
         ("holds", holds),
     ])
@@ -444,15 +452,16 @@ x        strato  approved  -         80/tcp   default  -
             stale_devices: vec!["phone".into()],
             tags: [("strato".to_string(), vec!["ops".to_string(), "servers".to_string()])].into(),
             dialable: [("strato".to_string(), true)].into(),
+            versions: [("lego2".to_string(), "1.0.0-beta.7".to_string())].into(),
             ..Default::default()
         };
         assert_eq!(
             nodes(&resp, now()),
             "\
-NODE    ADDRESS   ENDPOINT              SEEN    TRANSIT   EXIT      TAGS         NOTE
-lego2   10.1.0.1  -                     2m ago  approved  -         -
-strato  10.1.0.2  85.215.231.166:51820  never   on        offering  ops,servers
-phone   10.1.0.3  -                     never   -         yes       -            stale, run `device refresh`
+NODE    ADDRESS   ENDPOINT              SEEN    TRANSIT   EXIT      TAGS         VERSION       NOTE
+lego2   10.1.0.1  -                     2m ago  approved  -         -            1.0.0-beta.7
+strato  10.1.0.2  85.215.231.166:51820  never   on        offering  ops,servers  -
+phone   10.1.0.3  -                     never   -         yes       -            -             stale, run `device refresh`
 "
         );
         let shown = node(&resp, &strato, now());
@@ -460,6 +469,7 @@ phone   10.1.0.3  -                     never   -         yes       -           
         assert!(shown.contains("found over IPv6:  [2a01:4f8::2]:51820\n"), "{shown}");
         assert!(shown.contains("dialable:         yes\n"), "{shown}");
         assert!(shown.contains("tags:             ops,servers\n"), "{shown}");
+        assert!(shown.contains("version:          -\n"), "{shown}");
     }
 
     #[test]

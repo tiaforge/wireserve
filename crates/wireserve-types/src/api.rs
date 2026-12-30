@@ -497,6 +497,18 @@ pub struct PollRequest {
     /// while this is fresh. Absent when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reflexive_answering: bool,
+    /// The version of this agent (PLAN.md M53), for the admin to see which
+    /// nodes to upgrade. See [`is_valid_version`]. Nothing the coordinator
+    /// answers depends on it: that is what `capabilities` is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+/// Whether `v` can be the version in [`PollRequest::version`]: what a
+/// semantic version is made of, and short. It is shown to an admin.
+#[must_use]
+pub fn is_valid_version(v: &str) -> bool {
+    !v.is_empty() && v.len() <= 64 && v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
 }
 
 /// One peer's WireGuard source address, as another node sees it
@@ -988,6 +1000,11 @@ pub struct AdminPeersResponse {
     /// left out. Admin-only: a node never learns who else is tagged what.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub tags: std::collections::BTreeMap<String, Vec<String>>,
+    /// The version each node's agent runs (PLAN.md M53), by node name, as its
+    /// last poll said, however long ago. Left out: a device, a node that has
+    /// not polled yet, and an agent from before agents said so.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub versions: std::collections::BTreeMap<String, String>,
 }
 
 /// `POST /admin/groups` (PLAN.md M36).
