@@ -150,6 +150,11 @@ its new archive's `sudo ./wireserve-coordinator install` on its host. It matters
 learns from the coordinator who may reach its services, and opens none of
 them until a coordinator that says so answers.
 
+`wireserve-admin node list` shows the version each node's agent runs, as its
+last poll said, so a node that is off is listed with what it ran then. `-` is
+a device without an agent, or an agent from before 1.0.0-beta.7, which did
+not say.
+
 
 ## A coordinator with a new address
 

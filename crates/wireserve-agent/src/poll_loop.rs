@@ -362,6 +362,7 @@ pub fn build_poll_request(
         carry_port: transit.carry_port,
         dialable_v4: transit.dialable_v4,
         reflexive_answering: transit.reflexive_answering,
+        version: Some(env!("CARGO_PKG_VERSION").to_string()),
         tls_ready: {
             let mut ready = tls.ready;
             ready.truncate(wireserve_types::MAX_TLS_READY_PER_POLL);

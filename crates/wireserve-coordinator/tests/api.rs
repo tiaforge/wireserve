@@ -3517,6 +3517,36 @@ async fn every_node_has_its_own_stable_relay_port_and_its_reported_carry_port() 
     assert_eq!(relay_of(&body, "n3")["port"], json!(base + 2));
 }
 
+// ---- PLAN.md M53: the version each agent runs ----
+
+#[tokio::test]
+async fn an_admin_sees_the_version_each_agent_last_said_it_runs() {
+    let app = test_app();
+    let versions = async || {
+        let req = json_request("GET", "/admin/peers", Some(ADMIN), json!({}));
+        body_json(app.router.clone().oneshot(req).await.unwrap()).await["versions"].clone()
+    };
+    let t1 = admin_create_node(&app.router, "n1").await;
+    let t2 = admin_create_node(&app.router, "n2").await;
+    let n1 = register_node(&app.router, &t1, "pk1", 51820).await["bearer_token"].as_str().unwrap().to_string();
+    let n2 = register_node(&app.router, &t2, "pk2", 51821).await["bearer_token"].as_str().unwrap().to_string();
+    assert_eq!(versions().await, json!(null), "nobody has said");
+
+    let (_, body) = poll_full(&app.router, &n1, json!({ "services": [], "version": "1.0.0-beta.7" })).await;
+    assert!(!body.to_string().contains("beta.7"), "for the admin, not for other nodes: {body}");
+    poll_full(&app.router, &n2, json!({ "services": [] })).await;
+    assert_eq!(versions().await, json!({ "n1": "1.0.0-beta.7" }));
+
+    // What makes no sense is left out, and the poll answered all the same.
+    let (status, _) = poll_full(&app.router, &n2, json!({ "services": [], "version": "1.0 \u{1b}[2J" })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(versions().await, json!({ "n1": "1.0.0-beta.7" }));
+
+    // Put back to a release that does not say.
+    poll_full(&app.router, &n1, json!({ "services": [] })).await;
+    assert_eq!(versions().await, json!(null));
+}
+
 // ---- PLAN.md M40, M41, M49: phones reach every node end to end ----
 
 /// An agent's poll, as one on this version sends it: the relay and

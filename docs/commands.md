@@ -34,7 +34,7 @@ anywhere that can reach it):
 | `wireserve-admin node create <name>` | create a node, print a join token |
 | `wireserve-admin device create <name> [--exit [node]] [--dns <svc\|ip>] [--mesh-dns] [--out <file>] [--qr]` | create a device (an agent-less static peer, such as a phone) and write its `.conf`: every node end to end, through one carrier on its WireGuard port; `--exit` adds a full-tunnel profile, `--mesh-dns` names the resolver in the mesh profile too |
 | `wireserve-admin device refresh <name> [same flags]` | re-issue a device's `.conf` under a new key, same name and address; the old key stops working at once |
-| `wireserve-admin node list` | every node: address, endpoint, when it was last seen, transit, exit, tags, and a note on a device whose config is stale |
+| `wireserve-admin node list` | every node: address, endpoint, when it was last seen, transit, exit, tags, the version its agent runs, and a note on a device whose config is stale |
 | `wireserve-admin node show <name>` | every field of one node, including whether an agent is dialable and which addresses a device holds |
 | `wireserve-admin node revoke <name>` | cut a node off, keep its name reserved |
 | `wireserve-admin node rejoin <name>` | fresh join token, same name and address; the old key stops working at once |
