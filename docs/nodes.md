@@ -92,7 +92,7 @@ which.
 
 ## Using it without sudo
 
-`install`, `join` and `daemon` need root. Everything else (`wireserve
+`install`, `join`, `daemon` and `set-address` need root. Everything else (`wireserve
 <service>`, `status`, `transit`, `exit`, `leave`) only talks to the running
 daemon over a Unix socket, and needs no root of its own: whoever can open
 the socket can run them. By default that is root alone. If a group named
@@ -155,6 +155,27 @@ last poll said, so a node that is off is listed with what it ran then. `-` is
 a device without an agent, or an agent from before 1.0.0-beta.7, which did
 not say.
 
+
+## A coordinator with a new address
+
+When the coordinator moves, to another name or to another host together with
+its database, tell each node once:
+
+```sh
+sudo wireserve set-address https://mesh.example.com
+```
+
+The node keeps its keys, name, addresses and services, and its tunnels stay
+up. Before anything changes it asks the new address whether there is a
+coordinator that knows this node; if not, it says why and stays with the old
+one. If the agent isn't running, the new address is used from its next start.
+
+The coordinator has to be answering at the new address by then. After a move
+to another host, stop the old one first, so that nothing changes there which
+the new one never hears of. Phones and other devices without an agent never
+ask the coordinator and need nothing.
+
+This is for the same mesh only. To move a node to another one, `join` it there.
 
 ## Several agents on one host
 

@@ -23,7 +23,8 @@
 # rules, carry real traffic only for what each declared, don't fight over
 # the host firewall, clean up after each other only once one is dead, and
 # that the default instance clears up after a pre-instances (wg0) agent, and
-# that a group can use the daemon's socket without root while nobody else can.
+# that a group can use the daemon's socket without root while nobody else can,
+# and that running agents follow their coordinator to a new address.
 #
 # Prerequisites: root, the WireGuard kernel module, nft, iptables-nft, wg,
 # python3. Usage:
@@ -114,8 +115,9 @@ start_coordinator() {
     WIRESERVE_NET_V4_CIDR=$v4 WIRESERVE_NET_V6_PREFIX=$v6 WIRESERVE_REQUIRE_SERVICE_APPROVAL=false \
         "$BIN/wireserve-coordinator" >"$WORK/coord-$name.log" 2>&1 &
     PIDS+=("$!")
+    LAST_PID=$!
 }
-start_coordinator a 47820 10.201.0.0/24 fd00:201::/64
+start_coordinator a 47820 10.201.0.0/24 fd00:201::/64; COORD_A=$LAST_PID
 start_coordinator b 47830 10.202.0.0/24 fd00:202::/64
 sleep 1
 
@@ -286,6 +288,33 @@ echo "$out" | has "not permitted" || fail "a non-member got the wrong message: $
 pass "members of $GRP (by supplementary group) can use the daemon; everyone else is told why not"
 sleep $((POLL * 2))
 reach "$BETA" 7002 || fail "mesh B unreachable after the restart with the group"
+
+# ---------------------------------------------------------------------
+log "mesh A's coordinator moves, and its running agents follow (PLAN.md M54)"
+kill -TERM "$COORD_A"; wait "$COORD_A" 2>/dev/null || true
+url_of() { state "$WORK/$1/lib/agent-state.json" coordinator_url; }
+out=$(host --instance default set-address http://10.99.0.1:47840 2>&1) && fail "took an address where nothing answers"
+echo "$out" | has "does not answer" || fail "nothing there got the wrong message: $out"
+out=$(host --instance default set-address http://10.99.0.1:47830 2>&1) && fail "took the other mesh's coordinator"
+echo "$out" | has "does not know this node" || fail "the other mesh got the wrong message: $out"
+[ "$(url_of host)" = http://10.99.0.1:47820 ] || fail "a refused address was kept"
+pass "an address without a coordinator that knows the node is refused, and nothing changes"
+
+start_coordinator a 47840 10.201.0.0/24 fd00:201::/64
+sleep 1
+out=$(as_user --groups="$GRP_GID" env WIRESERVE_RUN_ROOT="$WORK/host/run" WIRESERVE_STATE_ROOT="$WORK/host/lib" \
+    "$WORK/wireserve-client" --instance work set-address http://10.99.0.1:47830 2>&1) && fail "a member of $GRP could change the address"
+echo "$out" | has "as root" || fail "a member got the wrong message: $out"
+host --instance default set-address http://10.99.0.1:47840 >/dev/null || fail "host: set-address failed"
+peer --instance default set-address http://10.99.0.1:47840 >/dev/null || fail "peer: set-address failed"
+[ "$(url_of host)" = http://10.99.0.1:47840 ] && [ "$(url_of peer)" = http://10.99.0.1:47840 ] || fail "the new address was not saved"
+# What one node declares now can only get to the other through the new one.
+host --instance default gamma 7004 >/dev/null
+sleep $((POLL * 3))
+grep -q 'gamma.wg' "$WORK/peer/hosts" || fail "nothing comes through the new address: $(cat "$WORK/peer/hosts")"
+reach "$ALPHA" 7001 || fail "mesh A unreachable after the move"
+host --instance default gamma off >/dev/null
+pass "both agents went on at the new address without a restart, with the same names and services"
 
 # ---------------------------------------------------------------------
 log "stopping one instance leaves the other untouched"

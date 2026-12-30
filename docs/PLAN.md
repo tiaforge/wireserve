@@ -6170,3 +6170,33 @@ trusted with root on all of them, which it is not today.
     `node list`, `node show`). What the coordinator offers a node still goes
     by `capabilities`, never by the version. A version that is not made of
     what versions are made of is left out, not a failed poll.
+
+## M54 — a coordinator with a new address
+
+A coordinator that moved to another name or host left its nodes polling the
+old one. The way out was to join each of them again, for a new identity, or
+to edit the state file by hand with the daemon stopped. Decided with the
+user (2026-12-30): `wireserve set-address URL`, for the same mesh only, which
+checks before it changes anything.
+
+396. **`set-address` asks first, and only root may say it** (2026-12-30).
+    The command asks the new address for `/probe`, without the token, so
+    that a typo does not send it to a stranger; then for `/reach` with it,
+    which changes nothing on the coordinator and answers 401 when it does
+    not know the node. A real poll would do too, but would declare services
+    there. Neither follows a redirect: the poll, a POST, would not get
+    through one. The transport check and the one for an address inside the
+    mesh's ranges are those of `join`. This does not prove the address is
+    the operator's coordinator: one built to say yes would be believed, as
+    it is in `join`.
+
+    The daemon holds the state in memory, so it makes the change itself,
+    then polls the new address at once and starts counting 401s afresh.
+    Whoever asks it to has to name the node's token: the socket is open to
+    the `wireserve` group, whose members can't read the token, and an
+    address of their own would get it at the next poll. That works the same
+    on Windows, where a pipe does not say who is asking as simply as a Unix
+    socket does. Without a daemon the command changes the state file under
+    the instance's lock. `set-address` is a reserved service name now; a
+    service already called that stays published, but can no longer be shown
+    or withdrawn by name.

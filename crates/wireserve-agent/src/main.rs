@@ -7,7 +7,7 @@ use wireserve_agent::ipc::{client, protocol::IpcRequest, AgentContext};
 use wireserve_agent::state::AgentState;
 use wireserve_agent::firewall::InteropHandle;
 use wireserve_agent::paths::{self, Instance};
-use wireserve_agent::{firewall, ifname, lock, platform, poll_loop, register, wg::WgInterface};
+use wireserve_agent::{address, firewall, ifname, lock, platform, poll_loop, register, wg::WgInterface};
 use wireserve_types::{FirewallBackend, PortMap};
 
 #[derive(Parser)]
@@ -148,6 +148,14 @@ enum Command {
         /// Print JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Use the coordinator at its new address; the node keeps its name, addresses and services (needs root)
+    // PLAN.md M54. For a coordinator that moved with its database. Another
+    // mesh's coordinator does not know this node and is refused.
+    SetAddress {
+        /// Its new address, e.g. https://mesh.example.com
+        #[arg(value_name = "URL")]
+        url: String,
     },
     /// Remove this node's interface, firewall rules and hosts entries, and stop the agent
     Leave,
@@ -349,6 +357,7 @@ async fn run(cli: Cli) {
         Command::Transit { action } => cmd_transit(&instance, action).await,
         Command::Exit { action } => cmd_exit(&instance, action).await,
         Command::Status { json } => cmd_status(&instance, json).await,
+        Command::SetAddress { url } => cmd_set_address(&instance, &url).await,
         Command::Leave => cmd_leave(&instance).await,
     };
 
@@ -546,7 +555,7 @@ async fn cmd_daemon(
     let ip6: std::net::Ipv6Addr = state.ip6.clone().unwrap_or_default().parse()?;
     let listen_port = state.listen_port.unwrap_or(register::DEFAULT_LISTEN_PORT);
     let private_key = state.private_key.clone().unwrap_or_default();
-    let coordinator_url = state.coordinator_url.clone().unwrap_or_default();
+    let mut coordinator_url = state.coordinator_url.clone().unwrap_or_default();
 
     // Which interface. Claimed here and held for the life of the process,
     // before any firewall state keyed on the name is touched — see
@@ -761,7 +770,9 @@ async fn cmd_daemon(
             }
         });
     }
+    let moved = Arc::new(tokio::sync::Notify::new());
     let ipc_ctx = AgentContext {
+        moved: moved.clone(),
         state: shared_state.clone(),
         state_path: state_path.clone(),
         instance: instance.name().to_string(),
@@ -840,6 +851,19 @@ async fn cmd_daemon(
                 tracing::info!("termination signal received — tearing down");
                 teardown_everything(&mut fw, &mut interop, &mut wg, &hosts_path, instance.hosts_label(), &socket_path, &shared_state, &state_path, false).await;
                 break;
+            }
+            // `set-address` (PLAN.md M54): poll there now, and count nothing
+            // the old address answered, or did not, against the new one. The
+            // directory held is dropped rather than built on: the new
+            // coordinator may run on a copy of the database from before it.
+            () = moved.notified() => {
+                coordinator_url = shared_state.lock().await.coordinator_url.clone().unwrap_or_default();
+                tracing::info!(%coordinator_url, "the coordinator has a new address");
+                held_directory = None;
+                coordinator_failures = 0;
+                unauthorized_streak = 0;
+                not_before = tokio::time::Instant::now();
+                interval.reset_immediately();
             }
             // The interval.
             scheduled = async {
@@ -950,6 +974,11 @@ async fn cmd_daemon(
                         unauthorized_streak = 0;
                         tracing::info!("poll cycle succeeded");
                     }
+                    // The old address, answering a poll sent before the
+                    // node was given the new one.
+                    Err(e)
+                        if e.is_unauthorized()
+                            && shared_state.lock().await.coordinator_url.as_deref() != Some(coordinator_url.as_str()) => {}
                     Err(e) if e.is_unauthorized() => {
                         unauthorized_streak += 1;
                         if unauthorized_streak < UNAUTHORIZED_STREAK_TO_TEARDOWN {
@@ -1293,6 +1322,39 @@ async fn cmd_status(instance: &Instance, json: bool) -> Result<(), Box<dyn std::
     Ok(())
 }
 
+/// `set-address` (PLAN.md M54). The new address is checked here; then the
+/// daemon is told, which holds the state in memory and would write over a
+/// file changed underneath it. Without one running, the file is changed
+/// under the instance's lock.
+async fn cmd_set_address(instance: &Instance, url: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let url = address::parse(url)?;
+    let state_path = instance.state_path();
+    if std::fs::File::open(&state_path).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) {
+        return Err(format!("could not read {}: run this as root (on Windows, from an elevated terminal)", state_path.display()).into());
+    }
+    let state = AgentState::load(&state_path)?;
+    address::check(&url, &state).await?;
+    match lock::lock_instance(instance) {
+        Ok(_lock) => {
+            // Read again: a daemon may have saved it and stopped meanwhile.
+            let mut state = AgentState::load(&state_path)?;
+            state.coordinator_url = Some(url.clone());
+            state.save(&state_path)?;
+            println!("ok: this node uses the coordinator at {url} once its agent is started; it isn't running now");
+        }
+        Err(lock::LockError::Busy { .. }) => {
+            let bearer = state.bearer_token.unwrap_or_default();
+            let request = IpcRequest::SetAddress { url: url.clone(), bearer };
+            match client::call(&instance.socket_path(), &request).await? {
+                wireserve_agent::ipc::IpcResponse::Error { message } => return Err(message.into()),
+                _ => println!("ok: this node uses the coordinator at {url} now; its name, addresses and services stay"),
+            }
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
 async fn cmd_leave(instance: &Instance) -> Result<(), Box<dyn std::error::Error>> {
     let resp = client::call(&instance.socket_path(), &IpcRequest::Leave).await?;
     // What the platform does after it: Windows removes the services.
@@ -1375,6 +1437,7 @@ mod tests {
     fn commands_still_win_over_services() {
         assert!(matches!(top(&["exit", "on"]), Command::Exit { action: Toggle::On }));
         assert!(matches!(top(&["status"]), Command::Status { json: false }));
+        assert!(matches!(top(&["set-address", "https://a"]), Command::SetAddress { url } if url == "https://a"));
         assert!(matches!(top(&["tls-serve"]), Command::TlsDaemon { .. }));
     }
 
