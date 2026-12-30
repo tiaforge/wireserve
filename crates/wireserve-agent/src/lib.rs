@@ -1,3 +1,4 @@
+pub mod address;
 pub mod backoff;
 pub mod endpoint_dns;
 pub mod firewall;
@@ -28,4 +29,4 @@ pub mod wg;
 /// Words that can't name a service declared here: `wireserve <word>` runs
 /// that command instead (PLAN.md M44). `off` is what withdraws one.
 pub const RESERVED_SERVICE_NAMES: &[&str] =
-    &["join", "install", "daemon", "tls-daemon", "tls-serve", "transit", "exit", "status", "leave", "help", "off"];
+    &["join", "install", "daemon", "tls-daemon", "tls-serve", "transit", "exit", "status", "set-address", "leave", "help", "off"];

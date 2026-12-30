@@ -1,7 +1,7 @@
 # Command reference
 
-On a node, talking to the local daemon over a Unix socket. `install`, `join`
-and `daemon` need root; the others need only access to the socket, which
+On a node, talking to the local daemon over a Unix socket. `install`, `join`,
+`daemon` and `set-address` need root; the others need only access to the socket, which
 members of the `wireserve` group have (see [Using it without sudo](nodes.md#using-it-without-sudo)):
 
 | Command | What it does |
@@ -13,6 +13,7 @@ members of the `wireserve` group have (see [Using it without sudo](nodes.md#usin
 | `wireserve transit on\|off` | opt in/out of relaying for two other nodes that can't reach each other directly (also needs `transit approve`) |
 | `wireserve exit on\|off` | opt in/out of sending the internet traffic of devices exported with `--exit` through this node (also needs `transit on` and approval) |
 | `wireserve status [--json]` | services (name, address, ports, owner, state, whether this node may reach it), peers (with each one's route — direct or via a carrier) and anything not published, from the last poll |
+| `wireserve set-address <url>` | the same mesh's coordinator has a new address: checks that it knows this node, then uses it. The node keeps its name, addresses and services (see [A coordinator with a new address](nodes.md#a-coordinator-with-a-new-address)) |
 | `wireserve leave` | tear down interface, firewall, hosts block |
 
 On the coordinator host, as root:

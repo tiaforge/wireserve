@@ -32,6 +32,9 @@ pub struct AgentContext {
     /// What `status` asks the coordinator what this node gets at each
     /// service with (`GET /reach`). `None` where nothing can be asked.
     pub client: Option<reqwest::Client>,
+    /// Told when the coordinator's address changed, so that the daemon polls
+    /// the new one now.
+    pub moved: Arc<tokio::sync::Notify>,
 }
 
 /// What this node gets at each service, by name. Differs from node to node,
@@ -346,6 +349,23 @@ async fn dispatch(ctx: &AgentContext, req: IpcRequest) -> (IpcResponse, bool) {
             }
             (IpcResponse::List(Box::new(view)), false)
         }
+        IpcRequest::SetAddress { url, bearer } => {
+            let mut state = ctx.state.lock().await;
+            if state.bearer_token.as_deref() != Some(bearer.as_str()) {
+                return (IpcResponse::error("only root can change the coordinator's address".to_string()), false);
+            }
+            let before = state.coordinator_url.replace(url);
+            match state.save(&ctx.state_path) {
+                Ok(()) => {
+                    ctx.moved.notify_one();
+                    (IpcResponse::Ok, false)
+                }
+                Err(e) => {
+                    state.coordinator_url = before;
+                    (IpcResponse::error(e.to_string()), false)
+                }
+            }
+        }
         IpcRequest::Leave => (IpcResponse::Ok, true),
     }
 }
@@ -493,10 +513,32 @@ mod tests {
                 reflexive_unknown: false,
                 shutdown: tx,
                 client: None,
+                moved: Arc::default(),
             },
             dir,
             rx,
         )
+    }
+
+    #[tokio::test]
+    async fn the_address_changes_for_whoever_can_read_the_token_and_the_daemon_is_told() {
+        let (ctx, _dir, _rx) = test_ctx();
+        {
+            let mut s = ctx.state.lock().await;
+            s.coordinator_url = Some("https://old".into());
+            s.bearer_token = Some("t".into());
+        }
+        let ask = |bearer: &str| IpcRequest::SetAddress { url: "https://new".into(), bearer: bearer.into() };
+
+        let (resp, _) = dispatch(&ctx, ask("guess")).await;
+        assert!(matches!(resp, IpcResponse::Error { .. }), "{resp:?}");
+        assert_eq!(ctx.state.lock().await.coordinator_url.as_deref(), Some("https://old"));
+
+        let (resp, shutdown) = dispatch(&ctx, ask("t")).await;
+        assert!(matches!(resp, IpcResponse::Ok) && !shutdown, "{resp:?}");
+        tokio::time::timeout(std::time::Duration::from_secs(1), ctx.moved.notified()).await.expect("the daemon is told");
+        let saved = AgentState::load(&ctx.state_path).unwrap();
+        assert_eq!((saved.coordinator_url.as_deref(), saved.bearer_token.as_deref()), (Some("https://new"), Some("t")));
     }
 
     #[test]

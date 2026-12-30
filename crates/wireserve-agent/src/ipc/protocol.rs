@@ -29,6 +29,12 @@ pub enum IpcRequest {
     /// `wireserve exit on|off`. Same shape as `TransitCapable`.
     ExitCapable { enabled: bool },
     List,
+    /// `wireserve set-address` (PLAN.md M54): poll the coordinator at `url`,
+    /// which the command has checked. `bearer` is this node's own token, as
+    /// proof that whoever asks can read the state file: a member of the
+    /// `wireserve` group can use this socket, and could otherwise have the
+    /// daemon hand the token to an address of their own.
+    SetAddress { url: String, bearer: String },
     Leave,
 }
 
