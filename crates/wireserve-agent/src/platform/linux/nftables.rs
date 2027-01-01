@@ -464,6 +464,26 @@ fn ungranted_exit_packets(t: &str, ifname: &str, clients: Option<&[Ipv4Addr]>) -
     rule(t, FORWARD_CHAIN, expr)
 }
 
+/// An exit's flow that one of the host's own rules sends somewhere else
+/// (PLAN.md M55): a port Docker publishes on the host's public address leads
+/// to the container. `exit-mark` looks at the destination before that
+/// rewrite, so the flow counted as one to the internet, and nobody had
+/// approved the container as a service. Refused wherever it leads, since
+/// where that is can't be told from the rules, and ahead of the accept for
+/// established flows, so that one open from before is cut too.
+fn redirected_exit_packets(t: &str, ifname: &str) -> NfObject<'static> {
+    rule(t, FORWARD_CHAIN, vec![
+        iifname_is(ifname),
+        has_bit(ct("mark", None), EXIT_MARK),
+        Statement::Match(Match {
+            left: ct("status", None),
+            right: Expression::String("dnat".into()),
+            op: Operator::IN,
+        }),
+        Statement::Drop(None::<Drop>),
+    ])
+}
+
 fn iifname_is_not(ifname: &str) -> Statement<'static> {
     Statement::Match(Match {
         left: meta(MetaKey::Iifname),
@@ -1034,6 +1054,9 @@ pub(crate) fn apply_batch_with(
     // are an exit's once the device is no longer its client.
     let exit = exit_chains(t, ifname, forwarding);
     objects.extend(ungranted_service_packets(t, FORWARD_CHAIN, ifname));
+    if !exit.is_empty() {
+        objects.push(redirected_exit_packets(t, ifname));
+    }
     objects.push(ungranted_exit_packets(t, ifname, (!exit.is_empty()).then_some(forwarding.exit.as_slice())));
     objects.push(rule(t, FORWARD_CHAIN, vec![iifname_is(ifname), established_or_related(), accept()]));
     if !mapped.is_empty() {
@@ -2275,6 +2298,9 @@ mod tests {
     ///   masqueraded, since that host cannot route to a mesh address;
     /// - it does not reach the LAN host, although forwarding and routing
     ///   would carry it there: private destinations are not the internet;
+    /// - nor does it reach what the host forwards its own public address to,
+    ///   as Docker does for a published port, or anything else a DNAT of the
+    ///   host's leads to (PLAN.md M55);
     /// - the internet host cannot open a connection into the mesh through
     ///   the guarded interface, even with a route to it.
     #[test]
@@ -2302,7 +2328,10 @@ mod tests {
              nsenter -t {internet} -n sh -euc 'ip link set lo up; ip addr add 203.0.113.2/24 dev i0; ip link set i0 up'
              nsenter -t {lan} -n sh -euc 'ip link set lo up; ip addr add 192.168.1.2/24 dev l0; ip link set l0 up; ip route add 100.90.0.0/24 via 192.168.1.1'
              echo 0 > /proc/sys/net/ipv4/conf/all/forwarding
-             for i in wg0 eth0 lan0; do echo 1 > /proc/sys/net/ipv4/conf/$i/forwarding; done"
+             for i in wg0 eth0 lan0; do echo 1 > /proc/sys/net/ipv4/conf/$i/forwarding; done
+             nft 'add table ip nat; add chain ip nat pre {{ type nat hook prerouting priority dstnat; }}
+               add rule ip nat pre ip daddr 203.0.113.1 dnat to 192.168.1.2
+               add rule ip nat pre ip daddr 203.0.113.50 dnat to 203.0.113.2'"
         );
         let out = std::process::Command::new("sh").args(["-euc", &setup]).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -2322,6 +2351,8 @@ mod tests {
         };
         let to_internet = ping(client, "203.0.113.2");
         let to_lan = ping(client, "192.168.1.2");
+        let to_published = ping(client, "203.0.113.1");
+        let to_redirected = ping(client, "203.0.113.50");
         let _ = std::process::Command::new("nsenter")
             .args(["-t", &internet.to_string(), "-n", "ip", "route", "add", "100.90.0.0/24", "via", "203.0.113.1"])
             .status();
@@ -2332,6 +2363,8 @@ mod tests {
         }
         assert!(to_internet, "the client must reach the internet host, masqueraded");
         assert!(!to_lan, "an exit must not forward to a private address");
+        assert!(!to_published, "nor to one the host's own address is forwarded to");
+        assert!(!to_redirected, "nor anywhere else the host redirects to");
         assert!(!into_mesh, "the guarded interface must not let anything new into the mesh");
     }
 
@@ -2555,8 +2588,19 @@ d, a = s.recvfrom(4); s.sendto(d, a)"
                 {"drop": null},
             ])
         );
+        // And those the host redirects, just as far ahead.
+        assert_eq!(
+            fwd_rules[established_at - 2],
+            json!([
+                iif("wg0"),
+                {"match": {"op": "==", "left": {"&": [{"ct": {"key": "mark"}}, EXIT_MARK]}, "right": EXIT_MARK}},
+                {"match": {"op": "in", "left": {"ct": {"key": "status"}}, "right": "dnat"}},
+                {"drop": null},
+            ])
+        );
         // `exit off`, or the device moved to another exit: all of them.
         let off = rules_in(&as_json(&apply_batch("wg0", &[], &exit_fwd(&[]))), "wireserve-fwd");
+        let established_at = off.iter().position(|r| *r == json!([iif("wg0"), established(), {"accept": null}])).unwrap();
         assert_eq!(off[established_at - 1], no_exit_left());
     }
 
