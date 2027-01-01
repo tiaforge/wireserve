@@ -1,7 +1,6 @@
 # Releasing
 
-Development happens on Forgejo. GitHub is a public push mirror, and the
-GitHub Actions there run the checks and publish releases.
+GitHub Actions run the checks and publish releases.
 
 ## What runs where
 
@@ -16,8 +15,8 @@ GitHub Actions there run the checks and publish releases.
      architectures.
   2. Runs every `deploy/e2e/run-*-test.sh` suite against exactly those
      binaries, on both architectures.
-  3. Started by a tag, it then publishes; started by hand or by the
-     nightly schedule, it stops here.
+  3. Started with a version, it then tags and publishes; started without
+     one, or by the nightly schedule, it stops here.
 
   The nightly run (03:17 UTC, on `main`) catches a broken suite the day
   it breaks instead of on release day. It skips itself when `main` has
@@ -39,47 +38,33 @@ GitHub Actions there run the checks and publish releases.
 
 ## Cutting a release
 
-1. **Dry run.** Push to Forgejo, wait for the mirror to sync, then on
-   GitHub go to Actions → Release → Run workflow, on `main`. It builds
-   and runs all the e2e suites, and publishes nothing.
-2. **Tag.** Once the dry run is green:
+On GitHub: Actions → Release → Run workflow, on `main`, with the version,
+such as `1.0.0-rc.1` (without a `v`). The workflow then:
 
-   ```sh
-   deploy/release.sh 1.0.0-beta.1
-   ```
+1. runs `deploy/release.sh`, which sets the version in `Cargo.toml`,
+   `Cargo.lock` and the download commands of the README and docs, and
+   commits "Release 1.0.0-rc.1", on a branch of its own,
+   `release/v1.0.0-rc.1`;
+2. builds that commit, and runs the CI checks and every e2e suite on it;
+3. tags it `v1.0.0-rc.1` and publishes;
+4. moves `main` to it, or merges it if `main` moved on meanwhile, and
+   deletes the branch.
 
-   It checks that you are on a clean `main` that matches `origin/main`,
-   sets the version in `Cargo.toml` and in the download commands of the
-   README and docs, commits "Release 1.0.0-beta.1", tags
-   `v1.0.0-beta.1`, and asks before pushing both to Forgejo. The mirror
-   carries the tag to GitHub, and the Release workflow builds, tests and
-   publishes it. The workflow refuses a tag that doesn't match the
-   version in `Cargo.toml`.
+Without a version it is a dry run, on any branch: it builds, runs the e2e
+suites and publishes nothing.
 
-Versions are semver, as Cargo requires: `1.0.0-beta.1`, not `1.0-beta1`.
+Versions are semver, as Cargo requires: `1.0.0-rc.1`, not `1.0-rc1`.
 Anything with a hyphen becomes a GitHub pre-release.
 
-**If a tag's run fails**, nothing has been published. Delete the tag on
-Forgejo (`git push origin :refs/tags/v1.0.0-beta.1` and
-`git tag -d v1.0.0-beta.1`). The next mirror sync removes it from GitHub
-too. Fix the problem, then release again.
-
-## Why the workflow never makes the tag
-
-A Forgejo push mirror runs `git push --mirror`, which deletes every ref on
-GitHub that Forgejo does not have. A tag made on GitHub would disappear at
-the next sync, and its release would turn back into a draft. Tags
-therefore always start on Forgejo.
+**If a run fails before the tag**, nothing was published and `main` has not
+changed. Fix the problem and start it again with the same version. **If it
+fails after the tag**, use "Re-run failed jobs": the tag stands, and the
+binaries it tested are still there.
 
 ## One-time setup
 
-- **Forgejo push mirror:** enable "sync when commits are pushed", so
-  the tag reaches GitHub straight away instead of at the next interval.
-  The mirror's token needs the `workflow` scope, or GitHub refuses
-  pushes that change `.github/workflows/`.
-- **Forgejo Actions:** if Actions is enabled on this repository, Forgejo
-  runs `.github/workflows` itself whenever there is no
-  `.forgejo/workflows`. Disable Actions for the repository there.
+- **The workflow pushes to `main`.** If `main` is ever protected, GitHub
+  Actions needs to be allowed past it.
 - **ghcr package:** after the first release, open the
   `wireserve-coordinator` package on GitHub and check that it is
   public. If it isn't, change its visibility once in the package

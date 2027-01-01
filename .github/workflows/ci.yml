@@ -1,6 +1,5 @@
 # Unit tests, clippy and an advisory check on every branch push and pull
-# request. Tags are left to release.yml, which builds and runs the e2e
-# suites instead.
+# request. release.yml runs them too, on the commit it is about to release.
 #
 # Actions are pinned to commit hashes: this repository is public, and a
 # moved tag in someone else's repository should not change what runs here.
@@ -10,12 +9,20 @@ on:
   push:
     branches: ["**"]
   pull_request:
+  workflow_call:
+    inputs:
+      ref:
+        description: The commit to check out; the pushed or pulled one when empty
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
+# A release's run goes by its commit, so that a push to main meanwhile does
+# not cancel it.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ inputs.ref || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -35,6 +42,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.ref }}
 
       # The firewall tests run real nft, iptables and wg inside unprivileged
       # network namespaces, which Ubuntu's AppArmor forbids by default. The
@@ -89,6 +97,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.ref }}
       - name: Rust toolchain
         run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -104,6 +113,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.ref }}
       - name: Rust toolchain
         run: rustup toolchain install stable --profile minimal --component clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -125,6 +135,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.ref }}
       - name: Rust toolchain
         run: rustup toolchain install stable --profile minimal --component clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2

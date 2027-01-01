@@ -34,11 +34,3 @@ wireserve is licensed under the [Apache License 2.0](LICENSE), and so is
 what you contribute: section 5 of the license says a contribution you
 submit is under its terms unless you say otherwise. There is no agreement
 to sign and nothing to add to your commits.
-
-## How pull requests are merged
-
-Development happens on a separate Forgejo server, and GitHub is a mirror of
-it. A pull request is therefore not merged with GitHub's "Merge" button.
-Your commits are merged on the main server, unchanged, and when the mirror
-updates, GitHub shows the pull request as merged. This can take a few
-minutes after the maintainer says it is done.
