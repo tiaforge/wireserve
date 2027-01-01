@@ -6354,3 +6354,16 @@ Found while fixing #399, fixed on its own (2027-01-01).
     keepalives renew both for as long as the phone is on. Only after a
     carrier's restart does a node now wait for the phone's next handshake
     with it, where one with another node could have told.
+
+## M58 — a release is started on GitHub
+
+Decided with the user (2027-01-01).
+
+404. **The Release workflow makes the tag.** Development no longer happens on
+    a server of its own that GitHub mirrors, which deleted every tag made on
+    GitHub and was why a tag had to be pushed from outside. A release is now
+    "Run workflow" with a version. The release commit waits on a branch of
+    its own until the builds, CI and every e2e suite passed on it, and only
+    then is it tagged, published and put on `main`, so a failed run leaves no
+    tag to delete. Pushing a tag starts nothing any more: one way to release,
+    not two.

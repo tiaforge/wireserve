@@ -1,25 +1,30 @@
 # Builds the release binaries, runs every e2e suite against exactly those
-# binaries on both architectures, and only then publishes them.
+# binaries on both architectures, and only then tags and publishes them.
 #
-#   - Started by hand (Actions → Release → Run workflow): a dry run. It
-#     builds and tests whatever commit it is started on, and publishes
-#     nothing.
+#   - Started by hand with a version (Actions → Release → Run workflow, on
+#     main): the real release. deploy/release.sh makes the commit "Release
+#     <version>", which waits on a branch of its own, release/v<version>,
+#     while it is built and tested. Once all of it passed, the commit is
+#     tagged v<version> and published, and main gets it. A run that fails
+#     before the tag leaves nothing behind: start it again with the same
+#     version.
+#   - Started by hand without a version: a dry run. It builds and tests
+#     whatever commit it is started on, and publishes nothing.
 #   - Nightly, on main: the same dry run, so a broken suite shows up the
 #     day it breaks rather than on release day. A night with no commit
 #     since the last green nightly is skipped.
-#   - A pushed tag v<version>: the real release. The tag comes from
-#     deploy/release.sh on the Forgejo side and reaches GitHub through the
-#     push mirror — this workflow never creates tags itself, because the
-#     mirror's `git push --mirror` would delete any it did.
 #
 # See docs/releasing.md. Actions are pinned to commit hashes (public
 # repository; see ci.yml).
 name: Release
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      version:
+        description: The version to release, such as 1.0.0-rc.1, without a v. Empty for a dry run.
+        type: string
+        default: ""
   # 03:17 UTC: GitHub delays scheduled runs around the top of the hour.
   # Schedules run on the default branch only.
   schedule:
@@ -28,17 +33,19 @@ on:
 permissions:
   contents: read
 
+# Releases wait for each other, and not for a dry run or a nightly.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.version && 'publish' || github.ref }}
   cancel-in-progress: false
 
 jobs:
   prepare:
     runs-on: ubuntu-24.04
     permissions:
-      contents: read
+      contents: write
       actions: read
     outputs:
+      commit: ${{ steps.commit.outputs.commit }}
       version: ${{ steps.version.outputs.version }}
       suites: ${{ steps.suites.outputs.suites }}
       skip: ${{ steps.unchanged.outputs.skip }}
@@ -58,20 +65,50 @@ jobs:
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Can this be released?
+        if: inputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::a release is started on main, not on $GITHUB_REF_NAME"
+            exit 1
+          fi
+          case $VERSION in v*) echo "::error::give the version without the v: ${VERSION#v}"; exit 1 ;; esac
+          if git ls-remote --exit-code --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "refs/tags/v$VERSION" >/dev/null; then
+            echo "::error::v$VERSION is released already"
+            exit 1
+          fi
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # On a branch of its own until it is tested; `cleanup` takes that away
+      # again. --force: one left by an earlier run of this version.
+      - name: Release commit
+        if: inputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          deploy/release.sh "$VERSION"
+          gh auth setup-git
+          git push --force origin "HEAD:refs/heads/release/v$VERSION"
+
+      # What every other job checks out.
+      - name: Commit
+        id: commit
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Version
         id: version
         run: |
           version=$(sed -n '/^\[workspace.package\]/,/^\[/ s/^version = "\(.*\)"$/\1/p' Cargo.toml)
           [ -n "$version" ] || { echo "::error::no version in Cargo.toml's [workspace.package]"; exit 1; }
-          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml's version $version"
-            exit 1
-          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       # Every run-*-test.sh, so a new suite is part of the release without
@@ -100,6 +137,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ needs.prepare.outputs.commit }}
 
       # RUSTUP_TOOLCHAIN: see the comment on it in deploy/docker/agent.Dockerfile.
       - name: cargo build --release
@@ -133,6 +171,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ needs.prepare.outputs.commit }}
       - name: Rust toolchain
         run: rustup toolchain install stable --profile minimal
       - name: wireguard-nt
@@ -168,6 +207,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ needs.prepare.outputs.commit }}
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -206,10 +246,44 @@ jobs:
             IMAGE=registry.access.redhat.com/ubi10/ubi-init:latest \
             "./deploy/e2e/$SUITE.sh"
 
+  # The unit tests, clippy and the advisory check, on the release commit. A
+  # dry run's commit had them when it was pushed.
+  ci:
+    needs: prepare
+    if: inputs.version != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.prepare.outputs.commit }}
+
+  # Everything passed. A dry run ends before this, and with it all below.
+  tag:
+    if: inputs.version != ''
+    needs: [prepare, build, build-windows, e2e, ci]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.prepare.outputs.commit }}
+      - name: Tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "v$VERSION" -m "wireserve $VERSION"
+          gh auth setup-git
+          git push origin "refs/tags/v$VERSION"
+
   publish:
-    # Only a tag publishes; a dry run ends after e2e.
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [prepare, build, build-windows, e2e]
+    if: inputs.version != ''
+    needs: [prepare, tag]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -221,6 +295,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ needs.prepare.outputs.commit }}
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -291,7 +366,7 @@ jobs:
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.commit }}
             org.opencontainers.image.licenses=Apache-2.0
             org.opencontainers.image.title=wireserve-coordinator
 
@@ -301,5 +376,53 @@ jobs:
         run: |
           flags=
           case $VERSION in *-*) flags=--prerelease ;; esac
-          gh release create "$GITHUB_REF_NAME" upload/* \
+          gh release create "v$VERSION" upload/* \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "wireserve $VERSION" --generate-notes $flags
+
+  # main gets the release commit, or a merge of it if main moved on while
+  # the release ran.
+  finish:
+    if: inputs.version != ''
+    needs: [prepare, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      COMMIT: ${{ needs.prepare.outputs.commit }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: main
+          fetch-depth: 0
+      - name: main to the release commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          gh auth setup-git
+          git merge -m "Merge release $VERSION" "$COMMIT"
+          git push origin HEAD:refs/heads/main
+
+  # Whatever happened, the release branch goes. A tag, once made, keeps the
+  # commit.
+  cleanup:
+    if: always() && inputs.version != '' && needs.prepare.outputs.commit != ''
+    needs: [prepare, finish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Delete the release branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: release/v${{ inputs.version }}
+        run: |
+          gh auth setup-git
+          url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git
+          if git ls-remote --exit-code --heads "$url" "refs/heads/$BRANCH" >/dev/null; then
+            git push "$url" --delete "refs/heads/$BRANCH"
+          fi
