@@ -262,6 +262,7 @@ impl DirectoryState {
             if m.generation == self.access_generation
                 && m.owner == owner_key
                 && m.always_sign_in == service.always_sign_in
+                && m.access.declaration.as_deref() == Some(service.declaration_id.as_str())
                 && m.facts == *facts
             {
                 return m.access.clone();
@@ -753,6 +754,7 @@ mod tests {
             denied_reason: None,
             approved_ports: None,
             always_sign_in: false,
+            declaration_id: "d1".into(),
         }
     }
 
@@ -945,6 +947,10 @@ mod tests {
         assert!(s.access_generation > generation);
         let after = s.access_for(&svc, &owner, &facts);
         assert_eq!(after.sources.len(), 2, "{after:?}");
+
+        // Declared afresh, or its node rejoined (PLAN.md M55).
+        let afresh = ServiceRow { declaration_id: "d2".into(), ..svc };
+        assert_eq!(s.access_for(&afresh, &owner, &facts).declaration.as_deref(), Some("d2"));
     }
 
     fn memo_len(s: &DirectoryState) -> usize {

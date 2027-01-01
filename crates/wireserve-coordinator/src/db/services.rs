@@ -27,6 +27,10 @@ pub struct ServiceRow {
     /// Its node said its backend reads the identity headers (PLAN.md #326,
     /// migration 0027): its terminated 443 is for people who sign in.
     pub always_sign_in: bool,
+    /// This declaration's own id, which sign-in sessions name (PLAN.md M55,
+    /// migration 0032): random, made with the row, kept while it lives, and
+    /// replaced when its node rejoins.
+    pub declaration_id: String,
 }
 
 impl ServiceRow {
@@ -119,6 +123,7 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ServiceRow> {
             .get::<_, Option<String>>("approved_ports")?
             .map(|json| serde_json::from_str(&json).unwrap_or_default()),
         always_sign_in: row.get("always_sign_in")?,
+        declaration_id: row.get("declaration_id")?,
     })
 }
 
@@ -759,6 +764,30 @@ mod tests {
         upsert_for_node(&mut conn, id, &[mapped("web", &["8080:5080"])], ApprovalMode::RequireApproval, RANGE).unwrap();
         assert_eq!(vip_of(&conn, "web").unwrap(), first);
         assert_eq!(row_for_name(&conn, "web").unwrap().unwrap().ports, vec!["8080:5080".parse::<PortMap>().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn a_declaration_keeps_its_id_until_it_is_withdrawn_or_its_node_rejoins() {
+        // PLAN.md M55.
+        let db = Db::open_in_memory_for_test();
+        let id = node_with_id(&db, "n1", "h1").await;
+        let mut conn = db.conn.lock().await;
+        let mode = ApprovalMode::RequireApproval;
+        let id_of = |conn: &Connection| row_for_name(conn, "web").unwrap().unwrap().declaration_id;
+        upsert_for_node(&mut conn, id, &[mapped("web", &["80"])], mode, RANGE).unwrap();
+        let first = id_of(&conn);
+        approve(&conn, id, "web", RANGE).unwrap();
+        upsert_for_node(&mut conn, id, &[mapped("web", &["80", "443"])], mode, RANGE).unwrap();
+        deny(&conn, id, "web", None).unwrap();
+        approve(&conn, id, "web", RANGE).unwrap();
+        assert_eq!(id_of(&conn), first, "changed, reviewed, denied, approved: still the same declaration");
+
+        crate::db::nodes::reissue_join_token(&conn, id, "h-again", None).unwrap();
+        let rejoined = id_of(&conn);
+        assert_ne!(rejoined, first);
+        upsert_for_node(&mut conn, id, &[], mode, RANGE).unwrap();
+        upsert_for_node(&mut conn, id, &[mapped("web", &["80"])], mode, RANGE).unwrap();
+        assert!(![first, rejoined].contains(&id_of(&conn)), "declared afresh");
     }
 
     #[tokio::test]

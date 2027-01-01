@@ -5,7 +5,9 @@
 //! checked on its own node without asking anyone. A token names one
 //! service (`aud`): the cookie holding it is that service's alone, and a
 //! terminator refuses one made out to any other — a service's owner, who
-//! sees its cookies, can replay them nowhere else.
+//! sees its cookies, can replay them nowhere else. It names the declaration
+//! too (`decl`, PLAN.md M55): once the name is another node's, its former
+//! owner can't replay them there either.
 //!
 //! The format is `wst1.<payload>.<signature>`, both base64url without
 //! padding; the payload is JSON, and the signature covers `wst1.<payload>`.
@@ -78,8 +80,23 @@ pub struct Session {
     pub groups: Vec<String>,
     /// The one service it is good for: `<service>.<domain>`.
     pub aud: String,
+    /// Which declaration of that service it is good for
+    /// ([`crate::ServiceAccess::declaration`]). `None` from a coordinator
+    /// from before M55.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decl: Option<String>,
     /// Unix seconds after which it must be renewed.
     pub exp: i64,
+}
+
+impl Session {
+    /// Whether it is made out to the service `fqdn`, as its node declares it
+    /// now: `declaration` is that declaration's id, `None` when the
+    /// coordinator names none — then only a token naming none is.
+    #[must_use]
+    pub fn is_for(&self, fqdn: &str, declaration: Option<&str>) -> bool {
+        self.aud.eq_ignore_ascii_case(fqdn) && self.decl.as_deref() == declaration
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -120,7 +137,7 @@ pub fn sign(key: &ed25519_dalek::SigningKey, session: &Session) -> String {
 }
 
 /// What `token` says, if `key` signed it. Says nothing about whether it is
-/// for this service or still fresh: [`Session::aud`] and [`Session::exp`]
+/// for this service or still fresh: [`Session::is_for`] and [`Session::exp`]
 /// are the caller's to check.
 pub fn verify(key: &ed25519_dalek::VerifyingKey, token: &str) -> Result<Session, TokenError> {
     if token.len() > MAX_TOKEN_LEN || !token.starts_with(TOKEN_PREFIX) {
@@ -171,6 +188,7 @@ mod tests {
             email: Some("anna@example.com".into()),
             groups: vec!["family".into()],
             aud: "grafana.int.test".into(),
+            decl: Some("d1".into()),
             exp: 1_900_000_000,
         }
     }
@@ -201,6 +219,32 @@ mod tests {
         assert_eq!(verify(&public, signed), Err(TokenError::Malformed), "no signature");
         assert_eq!(verify(&public, "wst2.a.b"), Err(TokenError::Malformed));
         assert_eq!(verify(&public, &"x".repeat(MAX_TOKEN_LEN + 1)), Err(TokenError::Malformed));
+    }
+
+    #[test]
+    fn a_token_is_for_one_declaration_of_one_service() {
+        let s = session();
+        assert!(s.is_for("Grafana.int.test", Some("d1")));
+        assert!(!s.is_for("vault.int.test", Some("d1")));
+        assert!(!s.is_for("grafana.int.test", Some("d2")), "declared by another node since");
+        assert!(!s.is_for("grafana.int.test", None), "named, but not known here");
+        let old = Session { decl: None, ..session() };
+        assert!(!old.is_for("grafana.int.test", Some("d1")), "from before tokens named one");
+        assert!(old.is_for("grafana.int.test", None), "a coordinator from before M55");
+    }
+
+    #[test]
+    fn a_token_reads_without_a_declaration_and_an_older_reader_skips_it() {
+        let text = serde_json::to_string(&Session { decl: None, ..session() }).unwrap();
+        assert!(!text.contains("decl"), "{text}");
+        assert_eq!(serde_json::from_str::<Session>(&text).unwrap().decl, None);
+        // What a terminator from before M55 reads of one that has it.
+        #[derive(Deserialize)]
+        struct Before {
+            aud: String,
+        }
+        let read: Before = serde_json::from_str(&serde_json::to_string(&session()).unwrap()).unwrap();
+        assert_eq!(read.aud, "grafana.int.test");
     }
 
     #[test]

@@ -423,6 +423,17 @@ mod tests {
         assert_eq!((si.public_key.as_str(), si.login_url.as_str()), ("pk", "https://mesh.test"));
     }
 
+    #[test]
+    fn the_terminator_is_told_which_declaration_sessions_must_name() {
+        // PLAN.md M55, as the coordinator sent it; an older one sends none.
+        let mut st = state(true, true);
+        assert_eq!(build_config(&st).services[0].access.declaration, None);
+        st.own_access[0].declaration = Some("d1".into());
+        let mut saved: AgentState = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
+        crate::poll_loop::sanitize_access(&mut saved.own_access, None);
+        assert_eq!(build_config(&saved).services[0].access.declaration.as_deref(), Some("d1"));
+    }
+
     /// `plex` declared `--always-sign-in`, on 443 and 80.
     fn for_people(mut st: AgentState) -> AgentState {
         let plex = &mut st.declared_services[0];

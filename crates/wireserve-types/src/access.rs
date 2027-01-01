@@ -145,6 +145,12 @@ pub struct ServiceAccess {
     /// ports stay with `open` and `sources`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub always_sign_in: bool,
+    /// Which declaration of the name this is (PLAN.md M55), a random id the
+    /// coordinator made: the terminator takes only sessions naming it
+    /// ([`crate::session::Session::decl`]), so those of a node that had the
+    /// name before are not good here. `None` from an older coordinator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declaration: Option<String>,
 }
 
 /// What one node gets at another node's service (PLAN.md M45): the answer

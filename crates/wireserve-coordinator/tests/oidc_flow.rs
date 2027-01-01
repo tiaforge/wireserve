@@ -606,6 +606,98 @@ async fn a_person_signs_in_to_a_service_and_only_its_own_node_learns_who() {
     assert_eq!(json(&app.router, "POST", "/sign-in/renew", &home, renew).await.0, StatusCode::GONE);
 }
 
+/// `bearer`'s node declaring grafana and serving it with TLS, as
+/// [`grafana`]'s `home` does: the id of its declaration, as the answer has it.
+async fn declares_grafana(app: &App, bearer: &str) -> String {
+    let poll = serde_json::json!({
+        "services": [{"name": "grafana", "ports": [{"public": 443, "target": 3000, "proto": "tcp"}]}],
+        "tls_ready": ["grafana"],
+        "capabilities": [wireserve_types::CAP_SIGN_IN],
+    });
+    let (status, body) = json(&app.router, "POST", "/poll", bearer, poll).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let access = body["access"].as_array().unwrap().iter().find(|a| a["name"] == "grafana").unwrap();
+    access["declaration"].as_str().unwrap_or_default().to_string()
+}
+
+/// `token`, changed by `change` and signed again by the coordinator's key
+/// ([`config`]'s).
+fn signed_again(token: &str, change: impl Fn(&mut wireserve_types::session::Session)) -> String {
+    let key = wireserve_types::session::signing_key(&[9; 32]);
+    let mut claims = wireserve_types::session::verify(&key.verifying_key(), token).unwrap();
+    change(&mut claims);
+    wireserve_types::session::sign(&key, &claims)
+}
+
+#[tokio::test]
+async fn a_service_that_moves_to_another_node_takes_no_sessions_with_it() {
+    // PLAN.md M55: whoever ran the service saw its visitors' tokens, and
+    // must not be let in with them where the name goes next.
+    let idp = start_idp().await;
+    let issuer = idp.lock().unwrap().issuer.clone();
+    let app = signing_app(&issuer);
+    let (home, other, _) = grafana(&app).await;
+    let (resp, cookies) = sign_in_as(&app, &idp, "alice", &["family"]).await;
+    let login = cookies.iter().find(|c| c.starts_with("wireserve-login=")).unwrap().clone();
+    let redeem = |ticket: &str| serde_json::json!({"fqdn": "grafana.int.test", "ticket": ticket, "bind": BIND});
+    let held = |token: &str| serde_json::json!({"fqdn": "grafana.int.test", "token": token});
+    let (_, answer) = json(&app.router, "POST", "/sign-in/redeem", &home, redeem(&ticket_of(&resp))).await;
+    let fresh = answer["token"].as_str().unwrap().to_string();
+    assert_eq!(json(&app.router, "POST", "/sign-in/renew", &home, held(&fresh)).await.0, StatusCode::OK);
+    // A ticket home saw in its callback, and kept.
+    let again = format!("/sign-in?service=grafana.int.test&bind={BIND}");
+    let kept = ticket_of(&call(&app.router, "GET", &again, Some(&login), None).await);
+
+    let (status, _) = json(&app.router, "POST", "/admin/nodes/home/revoke", "admin", serde_json::Value::Null).await;
+    assert!(status.is_success(), "{status}");
+    declares_grafana(&app, &other).await;
+
+    let expired = signed_again(&fresh, |s| s.exp = 1);
+    let from_before = signed_again(&fresh, |s| s.decl = None);
+    for (what, token) in [("fresh", &fresh), ("expired", &expired), ("from before tokens named a declaration", &from_before)] {
+        assert_eq!(json(&app.router, "POST", "/sign-in/renew", &other, held(token)).await.0, StatusCode::GONE, "{what}");
+        assert_eq!(json(&app.router, "POST", "/sign-in/end", &other, held(token)).await.0, StatusCode::GONE, "{what}");
+    }
+    assert_eq!(json(&app.router, "POST", "/sign-in/redeem", &other, redeem(&kept)).await.0, StatusCode::GONE, "nor its tickets");
+    let live = wireserve_coordinator::db::sessions::all(&*app.state.db.conn.lock().await).unwrap();
+    assert_eq!(live.len(), 1, "the person's session itself goes on");
+
+    // So the person is signed in at the new node without the provider.
+    let resp = call(&app.router, "GET", &again, Some(&login), None).await;
+    let (status, answer) = json(&app.router, "POST", "/sign-in/redeem", &other, redeem(&ticket_of(&resp))).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let (status, _) = json(&app.router, "POST", "/sign-in/renew", &other, held(answer["token"].as_str().unwrap())).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_node_that_rejoins_starts_its_services_sessions_afresh() {
+    // PLAN.md M55: whoever held its old key may hold its visitors' tokens.
+    let idp = start_idp().await;
+    let issuer = idp.lock().unwrap().issuer.clone();
+    let app = signing_app(&issuer);
+    let (home, other, key) = grafana(&app).await;
+    let before = declares_grafana(&app, &home).await;
+    assert_eq!(declares_grafana(&app, &home).await, before, "kept from poll to poll");
+    let (resp, _) = sign_in_as(&app, &idp, "alice", &["family"]).await;
+    let redeem = serde_json::json!({"fqdn": "grafana.int.test", "ticket": ticket_of(&resp), "bind": BIND});
+    let (_, answer) = json(&app.router, "POST", "/sign-in/redeem", &home, redeem).await;
+    let token = answer["token"].as_str().unwrap();
+    assert_eq!(wireserve_types::session::verify(&key, token).unwrap().decl.as_deref(), Some(before.as_str()));
+    let (_, polled) = json(&app.router, "POST", "/poll", &other, serde_json::json!({"services": []})).await;
+    assert!(!polled.to_string().contains(&before), "told to the service's own node only");
+
+    let (_, created) = json(&app.router, "POST", "/admin/nodes/home/rejoin", "admin", serde_json::json!({})).await;
+    let body = serde_json::json!({ "join_token": created["join_token"], "pubkey": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=", "listen_port": 51820 });
+    let (status, joined) = json(&app.router, "POST", "/register", "", body).await;
+    assert_eq!(status, StatusCode::OK, "{joined}");
+    let home = joined["bearer_token"].as_str().unwrap();
+    let after = declares_grafana(&app, home).await;
+    assert!(after.len() == 32 && after != before, "{before} {after}");
+    let renew = serde_json::json!({"fqdn": "grafana.int.test", "token": token});
+    assert_eq!(json(&app.router, "POST", "/sign-in/renew", home, renew).await.0, StatusCode::GONE);
+}
+
 #[tokio::test]
 async fn someone_the_service_does_not_admit_gets_no_ticket() {
     let idp = start_idp().await;

@@ -106,8 +106,9 @@ pub fn service_access<'a>(
     sign_in: &SignInFacts,
 ) -> ServiceAccess {
     let granted = rules.granted(&service.name);
+    let declaration = Some(service.declaration_id.clone());
     if granted.contains(&GrantSource::Everyone) {
-        let mut open = ServiceAccess { name: service.name.clone(), open: true, ..ServiceAccess::default() };
+        let mut open = ServiceAccess { name: service.name.clone(), open: true, declaration, ..ServiceAccess::default() };
         if service.always_sign_in {
             open.sign_in_groups = sign_in_groups(&granted);
             open.sign_in = sign_in.offered(&open.sign_in_groups);
@@ -132,6 +133,7 @@ pub fn service_access<'a>(
         sign_in,
         sign_in_groups,
         always_sign_in: service.always_sign_in,
+        declaration,
     }
 }
 
@@ -230,6 +232,7 @@ mod tests {
             denied_reason: None,
             approved_ports: None,
             always_sign_in: false,
+            declaration_id: "d1".into(),
         }
     }
 

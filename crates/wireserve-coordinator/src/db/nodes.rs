@@ -438,6 +438,9 @@ pub fn revoke(conn: &Connection, node_id: i64) -> Result<(), DbError> {
 /// replaced — and so does its owner (PLAN.md M38): the new token may go to
 /// another device.
 ///
+/// Its services stay declared, under new ids (PLAN.md M55): whoever holds
+/// the old identity saw their visitors' sessions, which end with it.
+///
 /// `gateway_node_id` and the node's `static_conf_peers` rows deliberately
 /// stay (PLAN.md M24). They describe how the device is *addressed*, in the
 /// same category as `ip4`/`ip6` just above, not what it is allowed to do
@@ -459,6 +462,7 @@ pub fn reissue_join_token(
         rusqlite::params![join_token_hash, join_token_expires_at, node_id],
     )
     .map_err(map_unique_violation)?;
+    tx.execute("UPDATE services SET declaration_id = lower(hex(randomblob(16))) WHERE node_id = ?1", [node_id])?;
     super::owners::forget(&tx, node_id)?;
     tx.commit()?;
     Ok(())
