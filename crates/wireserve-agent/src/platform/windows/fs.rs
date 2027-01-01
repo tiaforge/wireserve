@@ -36,10 +36,13 @@ pub fn make_private_dir(path: &Path) -> std::io::Result<()> {
 /// read a file can lock it. Released by the kernel when the handle closes,
 /// the holder dying included. The file stays behind, empty: removing it
 /// would race the next writer opening it.
-pub fn lock_for_update<T>(_path: &Path, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
-    let root = super::paths::state_root();
-    super::security::ensure_private_dir(&root)?;
-    let lock_path = root.join(HOSTS_LOCK);
+pub fn lock_for_update<T>(
+    state_root: &Path,
+    _path: &Path,
+    f: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    super::security::ensure_private_dir(state_root)?;
+    let lock_path = state_root.join(HOSTS_LOCK);
     let lock = OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)?;
     lock_until(&lock, &lock_path, Instant::now() + HOSTS_LOCK_WAIT)?;
     f()

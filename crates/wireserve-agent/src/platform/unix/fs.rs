@@ -53,11 +53,7 @@ const HOSTS_FILE_WAIT: Duration = Duration::from_secs(1);
 /// as long as it has the first. With neither it is an error, and the next
 /// poll tries again: under the units the file is written in place, and a
 /// reader in the middle of that would write back a truncated copy.
-pub fn lock_for_update<T>(path: &Path, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
-    lock_for_update_in(&super::paths::state_root(), path, f)
-}
-
-fn lock_for_update_in<T>(
+pub fn lock_for_update<T>(
     state_root: &Path,
     path: &Path,
     f: impl FnOnce() -> std::io::Result<T>,
@@ -151,12 +147,12 @@ mod tests {
         (dir, hosts, holder)
     }
 
-    /// `lock_for_update_in` on a thread, so that waiting for ever fails the
+    /// [`lock_for_update`] on a thread, so that waiting for ever fails the
     /// test rather than hangs it. Says whether the edit ran.
     fn edit(state_root: &Path, hosts: &Path) -> std::io::Result<()> {
         let (state_root, hosts) = (state_root.to_path_buf(), hosts.to_path_buf());
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || tx.send(lock_for_update_in(&state_root, &hosts, || Ok(()))));
+        std::thread::spawn(move || tx.send(lock_for_update(&state_root, &hosts, || Ok(()))));
         rx.recv_timeout(Duration::from_secs(20)).expect("still waiting for a lock")
     }
 
@@ -213,7 +209,7 @@ mod tests {
             for _ in 0..4 {
                 s.spawn(|| {
                     for _ in 0..3 {
-                        lock_for_update_in(state_root, hosts, || {
+                        lock_for_update(state_root, hosts, || {
                             let n: u32 = std::fs::read_to_string(hosts)?.parse().unwrap();
                             std::thread::sleep(Duration::from_millis(5));
                             std::fs::write(hosts, (n + 1).to_string())
