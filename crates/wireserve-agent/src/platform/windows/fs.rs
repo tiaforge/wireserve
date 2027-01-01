@@ -5,6 +5,9 @@
 
 use std::fs::OpenOptions;
 use std::path::Path;
+use std::time::Instant;
+
+use crate::fsutil::{lock_until, HOSTS_LOCK, HOSTS_LOCK_WAIT};
 
 /// The Windows counterparts of Unix's (these are Win32 error codes, not
 /// errnos): a file another process has open without delete sharing — the
@@ -26,27 +29,19 @@ pub fn make_private_dir(path: &Path) -> std::io::Result<()> {
     super::security::ensure_private_dir(path)
 }
 
-/// Runs a read-modify-write of `path` under an exclusive lock (see the
-/// Unix version). On Windows the lock is on a file of its own next to the
-/// hosts file, `.<name>.wireserve-lock`, which is never renamed over, so
-/// there is no retry dance. It lives in `drivers\etc`, where only
-/// administrators can create files, so no one else can hold it. Released
-/// by the kernel when the handle closes, the holder dying included. The
-/// file stays behind, empty: removing it would race the next writer
-/// opening it.
-pub fn lock_for_update<T>(path: &Path, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name"))?;
-    let mut lock_name = std::ffi::OsString::from(".");
-    lock_name.push(name);
-    lock_name.push(".wireserve-lock");
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path.with_file_name(lock_name))?;
-    lock.lock()?;
+/// Runs a read-modify-write of the hosts file under an exclusive lock (see
+/// the Unix version). On Windows that is only the lock file in the state
+/// root, which SYSTEM and Administrators alone can open (PLAN.md M55); one
+/// in `drivers\etc` would be readable by everyone, and a handle that can
+/// read a file can lock it. Released by the kernel when the handle closes,
+/// the holder dying included. The file stays behind, empty: removing it
+/// would race the next writer opening it.
+pub fn lock_for_update<T>(_path: &Path, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    let root = super::paths::state_root();
+    super::security::ensure_private_dir(&root)?;
+    let lock_path = root.join(HOSTS_LOCK);
+    let lock = OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)?;
+    lock_until(&lock, &lock_path, Instant::now() + HOSTS_LOCK_WAIT)?;
     f()
 }
 

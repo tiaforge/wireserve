@@ -208,7 +208,9 @@ beside it), and every other command takes the same flag.
 - **The hosts file**, `C:\Windows\System32\drivers\etc\hosts`: a block
   between `# BEGIN WIRESERVE` and `# END WIRESERVE` with every service's
   name, rewritten as the mesh changes. Nothing outside the block is
-  touched. A lock file, `.hosts.wireserve-lock`, stays beside it.
+  touched. (A `.hosts.wireserve-lock` beside it is left over from an older
+  version and can be deleted; the lock is `hosts.lock` in the state folder
+  now.)
 - **Routes** to the other nodes' mesh addresses and service addresses,
   through the mesh adapter only. Nothing else is routed through the mesh.
 - **Its state** in `C:\ProgramData\wireserve\`: keys, token and the last

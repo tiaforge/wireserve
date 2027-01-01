@@ -489,6 +489,9 @@ mod tests {
                     for round in 0..50 {
                         let ip = format!("10.{i}.0.{}", round % 250 + 1);
                         sync(path, Some(label), &[svc(label, &ip)], Naming::default()).unwrap();
+                        // Agents poll seconds apart. Without a pause one
+                        // writer could keep the others out past their wait.
+                        std::thread::sleep(std::time::Duration::from_millis(2));
                     }
                 });
             }
