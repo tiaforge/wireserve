@@ -549,6 +549,10 @@ pub fn holds(conn: &Connection) -> Result<Vec<Hold>, DbError> {
 /// which takes its own back first: phones that are not up to date send it
 /// to that node anyway. When only held addresses are left, the service gets
 /// none, and the log names the devices to refresh.
+///
+/// It stays held until the service that took it is approved (PLAN.md M55):
+/// one nobody approved lets go of its address without a hold of its own, so
+/// its node could otherwise free it by declaring and withdrawing.
 fn assign_vip(tx: &Connection, node_id: i64, name: &str, vip_range: &str) -> Result<(), DbError> {
     let (has, denied): (Option<String>, bool) = tx.query_row(
         "SELECT vip4, approved_at IS NULL AND denied_at IS NOT NULL FROM services WHERE node_id = ?1 AND name = ?2",
@@ -568,7 +572,6 @@ fn assign_vip(tx: &Connection, node_id: i64, name: &str, vip_range: &str) -> Res
                 "UPDATE services SET vip4 = ?1 WHERE node_id = ?2 AND name = ?3",
                 rusqlite::params![vip.to_string(), node_id, name],
             )?;
-            tx.execute("DELETE FROM released_service_addresses WHERE vip4 = ?1", [vip.to_string()])?;
             tracing::info!(event = "service_address_assigned", service = %name, vip4 = %vip);
         }
         Err(crate::ipam::IpamError::Exhausted) if !holds.is_empty() => {
@@ -591,6 +594,16 @@ fn assign_vip(tx: &Connection, node_id: i64, name: &str, vip_range: &str) -> Res
             "no address left for a service; it stays reachable at its node's address only"
         ),
     }
+    end_hold(tx, node_id, name)
+}
+
+/// The address of `name` is no longer held, if `name` is approved.
+fn end_hold(tx: &Connection, node_id: i64, name: &str) -> Result<(), DbError> {
+    tx.execute(
+        "DELETE FROM released_service_addresses \
+         WHERE vip4 = (SELECT vip4 FROM services WHERE node_id = ?1 AND name = ?2 AND approved_at IS NOT NULL)",
+        rusqlite::params![node_id, name],
+    )?;
     Ok(())
 }
 
@@ -662,6 +675,8 @@ pub fn approve(conn: &Connection, node_id: i64, name: &str, vip_range: &str) -> 
     )?;
     // Approved after a denial, it has no address yet.
     assign_vip(&tx, node_id, name, vip_range)?;
+    // Or it took back a held one while it waited.
+    end_hold(&tx, node_id, name)?;
     super::grants::promote_declared_group(&tx, name)?;
     tx.commit()?;
     Ok(ApproveOutcome::Approved)
@@ -885,6 +900,32 @@ mod tests {
         assert_eq!(vip_of(&conn, "b").unwrap(), a);
         assert!(held(&conn).is_empty(), "taken back, no longer held");
         let _ = z;
+    }
+
+    #[tokio::test]
+    async fn a_held_address_stays_held_until_the_service_that_took_it_is_approved() {
+        // PLAN.md M55: else its node could free it by declaring something
+        // nobody approves and withdrawing that.
+        let db = Db::open_in_memory_for_test();
+        let x = node_with_id(&db, "x", "hx").await;
+        let y = node_with_id(&db, "y", "hy").await;
+        device(&db, "phone", true).await;
+        let mut conn = db.conn.lock().await;
+        let mode = ApprovalMode::RequireApproval;
+        upsert_for_node(&mut conn, x, &[mapped("a", &["80"])], mode, RANGE).unwrap();
+        approve(&conn, x, "a", RANGE).unwrap();
+        let a = vip_of(&conn, "a").unwrap();
+        upsert_for_node(&mut conn, x, &[], mode, RANGE).unwrap();
+
+        upsert_for_node(&mut conn, x, &[mapped("b", &["80"])], mode, RANGE).unwrap();
+        assert_eq!(vip_of(&conn, "b").unwrap(), a, "its own node takes it back");
+        upsert_for_node(&mut conn, x, &[], mode, RANGE).unwrap();
+        upsert_for_node(&mut conn, y, &[mapped("c", &["80"])], mode, RANGE).unwrap();
+        assert_ne!(vip_of(&conn, "c").unwrap(), a, "b was never approved, and the phones still know a");
+
+        upsert_for_node(&mut conn, x, &[mapped("b", &["80"])], mode, RANGE).unwrap();
+        approve(&conn, x, "b", RANGE).unwrap();
+        assert!(held(&conn).is_empty(), "approved: b's now");
     }
 
     #[tokio::test]
