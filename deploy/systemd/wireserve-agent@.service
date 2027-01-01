@@ -25,7 +25,8 @@ Type=simple
 EnvironmentFile=-/etc/wireserve/agent.env
 EnvironmentFile=-/etc/wireserve/agent-%i.env
 
-ExecStartPre=+/bin/sh -c 'test -e /run/xtables.lock || : > /run/xtables.lock'
+# See wireserve-agent.service.
+ExecStartPre=+/bin/sh -c 'umask 077; : >> /run/xtables.lock; chmod 600 /run/xtables.lock'
 ExecStart=/usr/local/bin/wireserve --instance %i daemon
 Restart=on-failure
 RestartSec=2s

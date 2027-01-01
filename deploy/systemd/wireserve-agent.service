@@ -17,7 +17,10 @@ ExecStartPre=/usr/bin/install -d -m 0700 /run/wireserve
 # Legacy iptables serialises through this lock file; it must exist before
 # the sandbox below is set up for ReadWritePaths to grant it (the `+` runs
 # this one step outside the sandbox). Harmless where nothing uses it.
-ExecStartPre=+/bin/sh -c 'test -e /run/xtables.lock || : > /run/xtables.lock'
+# Root's alone, as iptables itself creates it: whoever can open it can hold
+# the lock, and keep every legacy iptables call on the host waiting. The
+# chmod is for one left readable by an earlier version of this unit.
+ExecStartPre=+/bin/sh -c 'umask 077; : >> /run/xtables.lock; chmod 600 /run/xtables.lock'
 ExecStart=/usr/local/bin/wireserve daemon
 Restart=on-failure
 RestartSec=2s
