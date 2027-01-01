@@ -162,10 +162,12 @@ fn lock_dir(_hosts: &Path) -> std::path::PathBuf {
 }
 
 /// Beside the test's own hosts file: the state root is the machine's, and
-/// moves while another test has `WIRESERVE_STATE_ROOT` set.
+/// moves while another test has `WIRESERVE_STATE_ROOT` set. In a directory
+/// that is there, as taking the lock makes it on Windows, and a test may
+/// need it missing.
 #[cfg(test)]
 fn lock_dir(hosts: &Path) -> std::path::PathBuf {
-    hosts.parent().unwrap().to_path_buf()
+    hosts.ancestors().skip(1).find(|d| d.is_dir()).unwrap().to_path_buf()
 }
 
 /// Reads the current hosts file. A missing file is treated as empty (the
