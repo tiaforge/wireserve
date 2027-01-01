@@ -198,9 +198,11 @@ pub struct Sorter {
     /// The pending handshakes from each address to each node, by the
     /// phone's index, oldest first.
     pending_by_phone: HashMap<(SocketAddrV4, SocketAddrV4), Vec<u32>>,
-    /// Where each device was last seen, and the address it dialled: where
-    /// a node's own handshake towards it goes.
-    devices_seen: HashMap<[u8; 32], (SocketAddrV4, SocketAddrV4, Instant)>,
+    /// Where each node last had each device, and the address it dialled:
+    /// where the node's own handshake towards it goes. Each node's word is
+    /// taken for itself alone (PLAN.md #403): a `mac1` needs only the
+    /// device's public key, so any of them can say a device is anywhere.
+    devices_seen: HashMap<(SocketAddrV4, [u8; 32]), (SocketAddrV4, SocketAddrV4, Instant)>,
     /// Node indexes learned since the last [`Sorter::take_new_indexes`].
     new_indexes: Vec<u32>,
     /// When each node that had an index diverted may have a whole
@@ -233,12 +235,13 @@ impl Sorter {
                 self.remove_pending(key);
             }
             self.burst_again.retain(|node, _| kept.contains(node));
+            self.devices_seen.retain(|(node, _), _| kept.contains(node));
             self.ports.retain(|(node, _), _| kept.contains(node));
             self.port_of.retain(|(node, _, _), _| kept.contains(node));
         }
         self.devices = devices.iter().map(|pk| (*pk, mac1_key(pk))).collect();
         let known: Vec<[u8; 32]> = devices.to_vec();
-        self.devices_seen.retain(|pk, _| known.contains(pk));
+        self.devices_seen.retain(|(_, pk), _| known.contains(pk));
     }
 
     /// Gives each node a pool of `size` ports. It only ever grows: a port
@@ -383,7 +386,7 @@ impl Sorter {
                 self.by_phone_index.insert(key, id);
                 self.learn(now, node, sender, id);
                 if let Some(pk) = device {
-                    self.devices_seen.insert(pk, (phone, local, now));
+                    self.devices_seen.insert((node, pk), (phone, local, now));
                 }
                 Action::ToPhone { phone, from: local }
             }
@@ -399,15 +402,15 @@ impl Sorter {
                 // The node may start one long after the device last sent it
                 // anything, to a port mapped to another address since: the
                 // port's address is taken only if the node has sent this
-                // device's packets through it. Otherwise, where the device
-                // was last vouched for.
+                // device's packets through it. Otherwise, where this node
+                // last vouched for the device.
                 let tied = match on {
                     Via::Pool(slot) => self.ports.get(&(node, slot)).filter(|m| m.device == Some(pk)).map(|m| (m.phone, m.local)),
                     Via::Main => None,
                 };
                 let (phone, local) = match tied {
                     Some(at) => at,
-                    None => match self.devices_seen.get(&pk) {
+                    None => match self.devices_seen.get(&(node, pk)) {
                         Some((phone, local, _)) => (*phone, *local),
                         None => return Action::Drop,
                     },
@@ -419,7 +422,7 @@ impl Sorter {
                     self.remove(old);
                 }
                 if tied.is_some() {
-                    self.devices_seen.insert(pk, (phone, local, now));
+                    self.devices_seen.insert((node, pk), (phone, local, now));
                 }
                 let id = self.insert(Session { node, phone, local, node_index: sender, phone_index: None, device: Some(pk), seen: now });
                 self.learn(now, node, sender, id);
@@ -440,7 +443,7 @@ impl Sorter {
                     if let Some((phone, local)) = at.filter(|_| !cookie) {
                         (s.phone, s.local) = (phone, local);
                         if let Some(pk) = device {
-                            self.devices_seen.insert(pk, (phone, local, now));
+                            self.devices_seen.insert((node, pk), (phone, local, now));
                         }
                     }
                     let (phone, local) = at.unwrap_or((s.phone, s.local));
@@ -468,7 +471,7 @@ impl Sorter {
                         (s.phone, s.local, s.phone_index, s.seen) = (phone, local, Some(receiver), now);
                         self.by_phone_index.insert(key, id);
                         if let Some(pk) = device {
-                            self.devices_seen.insert(pk, (phone, local, now));
+                            self.devices_seen.insert((node, pk), (phone, local, now));
                         }
                         Action::ToPhone { phone, from: local }
                     }
@@ -885,6 +888,29 @@ mod tests {
         assert_eq!(w.sorter.pending(), 0);
         assert_eq!(w.phone_sends(&data(&mut p)), Action::ToNode(a(MINIPC), Via::Main));
         assert_eq!(w.node_sends(MINIPC, &data(&mut n)), AT_PHONE);
+    }
+
+    /// A relayed node answers a handshake from an address of its own with a
+    /// device's `mac1`, for which it needs only the public key (PLAN.md
+    /// #403). That says where the device is for that node alone: another
+    /// node's own handshake still goes to the phone, and one that has never
+    /// heard from the device is not sent there either.
+    #[test]
+    fn where_one_node_says_a_device_is_moves_no_other_nodes_handshake() {
+        let mut w = World::new();
+        let (minipc, nas) = (End::new(2), End::new(3));
+        let (_p, _n) = w.handshake(MINIPC, &minipc, 1);
+        assert_eq!(w.sent_from(SPOOFED, &forged_initiation(77, &nas.public)), Action::ToNode(a(NAS), Via::Main));
+        let at_spoofed = at(SPOOFED);
+        assert_eq!(w.node_sends(NAS, &forged_response(900, 77, &w.phone.public)), at_spoofed);
+        let mut rekey = minipc.tunnel_to(&w.phone, 300);
+        assert_eq!(w.node_sends(MINIPC, &initiation(&mut rekey)), AT_PHONE);
+
+        let mut w = World::new();
+        assert_eq!(w.sent_from(SPOOFED, &forged_initiation(77, &nas.public)), Action::ToNode(a(NAS), Via::Main));
+        assert_eq!(w.node_sends(NAS, &forged_response(900, 77, &w.phone.public)), at_spoofed);
+        let mut first = minipc.tunnel_to(&w.phone, 300);
+        assert_eq!(w.node_sends(MINIPC, &initiation(&mut first)), Action::Drop);
     }
 
     #[test]

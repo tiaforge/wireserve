@@ -5753,7 +5753,7 @@ user is marked so. What was found and left is #373.
       it can still address was used within 180 s. A node's own initiation
       can come at any time later, so it goes to a port's address only where
       the port carried the device its `mac1` names, and else to the device's
-      last vouched address.
+      last vouched address (that node's own word only: #403).
     - *The main socket is #370 as it was*: for an address its node's pool
       has no port left for, for a carrier whose pool could not open, and
       for anything a node sends there. Pending handshakes, the index checks
@@ -6334,3 +6334,23 @@ socket instead, opt-in.
     `WIRESERVE_COORDINATOR_URL`. `install --reconfigure` keeps a socket it
     finds and never asks about it. The unit is unchanged: its state
     directory works, and a `RuntimeDirectory=` drop-in gives one under /run.
+
+## M57 — a phone is where each node says, for that node
+
+Found while fixing #399, fixed on its own (2027-01-01).
+
+403. **A node's word for where a device is counts for itself alone**
+    (corrects #374). The carrier kept one last address per device, set by
+    whichever relayed node had sent it something, and sent every node's own
+    handshake there when it came from the main socket or from a port that
+    had not carried the device. But a node needs only the device's public
+    key for the `mac1` that names it, so a compromised one could answer a
+    handshake from an address of its own and draw the other nodes'
+    handshakes there. They failed, nothing in them can be read, and the
+    phone's own next handshake put it right. Now the address is kept per
+    node and device. Little is lost by it: a node has an endpoint for a
+    device only once it has heard from it through the carrier, which is when
+    the carrier learns the address for that node too, and the exported
+    keepalives renew both for as long as the phone is on. Only after a
+    carrier's restart does a node now wait for the phone's next handshake
+    with it, where one with another node could have told.
