@@ -6299,3 +6299,38 @@ kinds of mistake behind them, and the code checked for the same kinds
     new terminator. A node's agent and terminator upgrade together: an older
     agent drops the id, and sign-ins there fail until it is upgraded.
     Withdrawing and declaring again is a new declaration too.
+
+## M56 — the admin API on a Unix socket
+
+Where the coordinator runs in a container and something on the host
+administers it, the admin port had to be on a private address of a network
+the two share. Decided with the user (2027-01-01): it can listen on a Unix
+socket instead, opt-in.
+
+402. **A socket in place of the port, never beside it.**
+    `WIRESERVE_ADMIN_LISTEN_ADDR=unix:/absolute/path`, and the same form as
+    `wireserve-admin`'s coordinator URL. One setting and one listener, so a
+    socket takes the admin API off the network for good. The default and TCP
+    stay as they were. The token is still asked for: a container with the
+    same user id and the directory mounted could open the socket too.
+
+    It is `0600` and the coordinator user's. The mode is set between `bind`
+    and `listen`, and until `listen` the kernel refuses every connection, so
+    nobody can use it under a looser one; the umask is the whole process's,
+    and changing it would race. The directory is the operator's, neither
+    made nor changed. A socket nobody answers on is replaced at the start.
+    One that answers, one that can't be tried and anything that is no socket
+    stop the start, and nothing but a dead socket is ever deleted. A clean
+    stop removes the file while its listener is still open, if it is still
+    the same inode.
+
+    A request over it comes from no address: a failed one counts towards the
+    global budget, and so the delay, but on no address's account, and its
+    log line has no `client_ip`. A word in its place would not do:
+    fail2ban's `<HOST>` matches names and bans what they resolve to.
+
+    Beside a coordinator, `wireserve-admin` with no URL given goes by
+    `WIRESERVE_ADMIN_LISTEN_ADDR` itself, so the image no longer sets
+    `WIRESERVE_COORDINATOR_URL`. `install --reconfigure` keeps a socket it
+    finds and never asks about it. The unit is unchanged: its state
+    directory works, and a `RuntimeDirectory=` drop-in gives one under /run.
