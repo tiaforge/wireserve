@@ -387,3 +387,76 @@ fn delete_node_sends_delete_with_admin_token_and_validates_name_first() {
     let wrong = AdminClient::new(mock.base_url.as_str(), "wrong-token");
     assert!(wireserve_admin::cmd_delete_node(&wrong, "orphan").is_err());
 }
+
+// ---- the admin API on a Unix socket (PLAN.md M56) ----
+
+/// The real `wireserve-admin`, with nothing of this machine's own settings
+/// and a proxy that would fail anything sent through it.
+fn admin_command(args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_wireserve-admin"))
+        .args(args)
+        .env_clear()
+        .env("HOME", "/nonexistent/path/for/test")
+        .env("http_proxy", "http://127.0.0.1:9")
+        .env("all_proxy", "http://127.0.0.1:9")
+        .env("no_proxy", "127.0.0.1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn the_cli_works_through_a_socket_and_registers_a_device_over_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let admin = MockCoordinator::start_admin_on_socket(TOKEN, &dir.path().join("admin.sock"));
+    let nodes = MockCoordinator::start_register_only(TOKEN);
+
+    let out = admin_command(&["--coordinator-url", &admin.base_url, "--admin-token", TOKEN, "node", "create", "laptop"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("jtk_mock"));
+    assert!(!stderr.contains("warning"), "nothing crosses a network: {stderr}");
+
+    let conf = dir.path().join("phone.conf");
+    let args = ["--coordinator-url", &admin.base_url, "--admin-token", TOKEN, "--register-url", &nodes.base_url];
+    let out = admin_command(&[&args[..], &["device", "create", "phone", "--out", conf.to_str().unwrap()]].concat());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(conf.exists());
+    assert_eq!(nodes.paths(), ["/register"], "the node-facing listener is still its own, over HTTP");
+}
+
+#[test]
+fn a_wrong_token_or_path_is_an_error_through_a_socket_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let admin = MockCoordinator::start_admin_on_socket(TOKEN, &dir.path().join("admin.sock"));
+    let gone = format!("unix:{}/gone.sock", dir.path().display());
+    for (url, token, want) in [
+        (admin.base_url.as_str(), "wrong", "401"),
+        (gone.as_str(), TOKEN, "is the coordinator running?"),
+        ("unix:admin.sock", TOKEN, "unix:/absolute/path"),
+    ] {
+        let out = admin_command(&["--coordinator-url", url, "--admin-token", token, "node", "list"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && stderr.contains(want), "{url}: {stderr}");
+    }
+}
+
+#[test]
+fn a_redirect_is_not_followed_from_a_socket() {
+    use std::io::{Read, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("admin.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let served = std::thread::spawn(move || {
+        // The first connection is the client's look at whether anyone is there.
+        drop(listener.accept().unwrap());
+        let (mut conn, _) = listener.accept().unwrap();
+        let _ = conn.read(&mut [0; 4096]).unwrap();
+        conn.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://192.0.2.1/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+    });
+    let client = AdminClient::for_url(&format!("unix:{}", path.display()), TOKEN).unwrap();
+    let err = client.list_peers().unwrap_err();
+    assert!(matches!(err, wireserve_admin::client::ClientError::Api { status, .. } if status == 307), "{err}");
+    served.join().unwrap();
+}

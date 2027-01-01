@@ -67,6 +67,9 @@ fn bearer_of(headers: &axum::http::HeaderMap) -> Option<&str> {
 /// `X-Forwarded-For` value, since spec §7 puts a proxy in front of the
 /// coordinator and `ConnectInfo` would otherwise always just be that
 /// proxy's own address for every request from every node (S4).
+///
+/// `None` for a request over the admin socket (PLAN.md M56), which comes from
+/// no address, whatever its headers say.
 fn source_ip(state: &AppState, parts: &Parts) -> Option<IpAddr> {
     let connect_ip = parts
         .extensions
@@ -139,12 +142,17 @@ fn node_endpoint(parts: &Parts) -> &'static str {
 
 fn record_failed_auth(state: &AppState, parts: &Parts, endpoint: &str, reason: &str) -> AuthError {
     let ip = source_ip(state, parts);
-    if let Some(ip) = ip {
-        state.rate_limiter.record_failure(ip);
+    match ip {
+        Some(ip) => state.rate_limiter.record_failure(ip),
+        None => state.rate_limiter.record_failure_from_nowhere(),
     }
+    // Over the admin socket there is no `client_ip` at all, rather than a
+    // word in its place: fail2ban's <HOST> matches names too, and looks them
+    // up to ban what they resolve to.
     tracing::warn!(
         event = "auth_failure",
-        client_ip = %ip.map_or_else(|| "unknown".to_string(), |i| i.to_string()),
+        client_ip = ip.map(tracing::field::display),
+        via = ip.is_none().then_some("unix socket"),
         endpoint = endpoint,
         reason = reason,
     );

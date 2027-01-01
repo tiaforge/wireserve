@@ -1,6 +1,7 @@
+use std::future::{Future, IntoFuture};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use wireserve_coordinator::{build_state_with_dns, config, dns, db::Db, rate_limit, reflexive, routes, Config};
+use wireserve_coordinator::{admin_socket, build_state_with_dns, config, config::AdminListen, dns, db::Db, rate_limit, reflexive, routes, Config};
 
 /// Initialises logging with `info` as the floor rather than tracing's own
 /// default.
@@ -99,7 +100,7 @@ async fn serve() {
     });
 
     let listen_addr = config.listen_addr;
-    let admin_listen_addr = config.admin_listen_addr;
+    let admin_listen_addr = config.admin_listen_addr.clone();
     let net_v4_cidr = config.net_v4_cidr.clone();
     let net_v6_prefix = config.net_v6_prefix.clone();
     let reflexive_rate_limit_max = config.reflexive_rate_limit_max;
@@ -124,7 +125,7 @@ async fn serve() {
 
     let node_app = routes::node_router(state.clone())
         .into_make_service_with_connect_info::<SocketAddr>();
-    let admin_app = routes::admin_router(state).into_make_service_with_connect_info::<SocketAddr>();
+    let admin_app = routes::admin_router(state);
 
     let node_listener = tokio::net::TcpListener::bind(listen_addr)
         .await
@@ -132,12 +133,18 @@ async fn serve() {
             eprintln!("failed to bind node-facing listener on {listen_addr}: {err}");
             std::process::exit(1);
         });
-    let admin_listener = tokio::net::TcpListener::bind(admin_listen_addr)
-        .await
-        .unwrap_or_else(|err| {
-            eprintln!("failed to bind admin listener on {admin_listen_addr}: {err}");
-            std::process::exit(1);
-        });
+    let bound = match &admin_listen_addr {
+        AdminListen::Tcp(addr) => {
+            tokio::net::TcpListener::bind(addr).await.map(AdminListener::Tcp).map_err(|err| err.to_string())
+        }
+        AdminListen::Unix(path) => {
+            admin_socket::bind(path).await.map(|(listener, file)| AdminListener::Unix(listener, file))
+        }
+    };
+    let admin_listener = bound.unwrap_or_else(|err| {
+        eprintln!("failed to bind admin listener on {admin_listen_addr}: {err}");
+        std::process::exit(1);
+    });
     // Same port NUMBER as the node-facing HTTP listener, just UDP — TCP
     // and UDP are independent port namespaces, so this has never
     // conflicted with the listener above (PLAN.md M22). Always bound to
@@ -222,7 +229,13 @@ async fn serve() {
         listen_addr.port()
     );
     eprintln!();
-    eprintln!("  Next: add a node —  wireserve-admin node create <name>");
+    match &admin_listen_addr {
+        AdminListen::Tcp(_) => eprintln!("  Next: add a node —  wireserve-admin node create <name>"),
+        AdminListen::Unix(_) => {
+            eprintln!("  The admin API is on a socket that only root and this process's user can open.");
+            eprintln!("  Next: add a node —  wireserve-admin --coordinator-url {admin_listen_addr} node create <name>");
+        }
+    }
     eprintln!("========================================================================");
 
     tracing::info!(%listen_addr, %admin_listen_addr, %reflexive_addr, "wireserve-coordinator starting");
@@ -247,7 +260,18 @@ async fn serve() {
     // only so that `ConnectInfo<SocketAddr>` comes with it.
     let node_listener = axum::serve::ListenerExt::tap_io(wireserve_coordinator::stall::StallGuarded(node_listener), |_| {});
     let node_server = axum::serve(node_listener, node_app).with_graceful_shutdown(stopped(stop_rx.clone()));
-    let admin_server = axum::serve(admin_listener, admin_app).with_graceful_shutdown(stopped(stop_rx));
+    let (admin_server, admin_socket_file): (AdminServer, _) = match admin_listener {
+        AdminListener::Tcp(listener) => {
+            let app = admin_app.into_make_service_with_connect_info::<SocketAddr>();
+            (Box::pin(axum::serve(listener, app).with_graceful_shutdown(stopped(stop_rx)).into_future()), None)
+        }
+        // No `ConnectInfo`: a request over the socket comes from no address,
+        // and `auth` takes its absence to mean just that.
+        AdminListener::Unix(listener, file) => {
+            let app = admin_app.into_make_service();
+            (Box::pin(axum::serve(listener, app).with_graceful_shutdown(stopped(stop_rx)).into_future()), Some(file))
+        }
+    };
     let servers = async { tokio::try_join!(node_server, admin_server) };
     tokio::pin!(servers);
 
@@ -255,6 +279,10 @@ async fn serve() {
         result = &mut servers => result,
         () = termination_signal() => {
             tracing::info!("termination signal received — finishing open requests, then stopping");
+            // Before the listener closes; see `SocketFile::remove`.
+            if let Some(file) = admin_socket_file {
+                file.remove();
+            }
             let _ = stop_tx.send(());
             tokio::time::timeout(SHUTDOWN_GRACE, servers).await.unwrap_or_else(|_| {
                 tracing::warn!("requests still open after {}s; stopping anyway", SHUTDOWN_GRACE.as_secs());
@@ -267,6 +295,15 @@ async fn serve() {
         std::process::exit(1);
     }
 }
+
+/// The admin listener, whichever kind it is.
+enum AdminListener {
+    Tcp(tokio::net::TcpListener),
+    Unix(tokio::net::UnixListener, admin_socket::SocketFile),
+}
+
+/// The admin API being served, on either kind of listener.
+type AdminServer = std::pin::Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>;
 
 /// How long a stop waits for requests already in hand. Well inside
 /// Podman's 10s stop timeout, so a stop never ends in a kill.

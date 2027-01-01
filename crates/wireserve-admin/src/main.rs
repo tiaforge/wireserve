@@ -7,7 +7,7 @@ use wireserve_types::NodeKind;
 #[derive(Parser)]
 #[command(name = "wireserve-admin", version, about = "Manages a wireserve mesh through its coordinator")]
 struct Cli {
-    /// The coordinator's admin URL [env: WIRESERVE_COORDINATOR_URL]
+    /// The coordinator's admin URL, or unix:/path of its admin socket [env: WIRESERVE_COORDINATOR_URL]
     #[arg(long, value_name = "URL", global = true, display_order = 100)]
     coordinator_url: Option<String>,
     /// The admin token [env: WIRESERVE_ADMIN_TOKEN]
@@ -940,7 +940,7 @@ fn build_client(
     let url = config::resolve_coordinator_url_interactive(coordinator_url.as_deref())?;
     warn_if_plaintext_to_remote_host(&url);
     let token = config::resolve_admin_token_interactive(admin_token.as_deref())?;
-    Ok(AdminClient::new(url, token))
+    Ok(AdminClient::for_url(&url, &token)?)
 }
 
 /// Resolves the register URL the same way `device create` does (flag → env

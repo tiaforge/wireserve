@@ -232,6 +232,35 @@ fn endpoint_host(s: &str) -> Option<&str> {
     (!host.is_empty() && !port.is_empty()).then_some(host)
 }
 
+/// How an admin address names a Unix socket instead of a TCP one:
+/// `unix:/absolute/path` (PLAN.md M56).
+pub const UNIX_SOCKET_PREFIX: &str = "unix:";
+
+/// The longest path a socket may have: what the kernel's `sockaddr_un` holds
+/// before its closing zero byte. 108 bytes with it on Linux, 104 on the BSDs
+/// and macOS.
+const MAX_UNIX_SOCKET_PATH: usize = if cfg!(any(target_os = "linux", target_os = "android")) { 107 } else { 103 };
+
+/// The path in a `unix:/absolute/path` address, `None` for any other kind of
+/// address, and an error for one that no socket can be at. Shared by the
+/// coordinator, which listens there, and `wireserve-admin`, which connects.
+#[must_use]
+pub fn unix_socket_path(addr: &str) -> Option<Result<&std::path::Path, String>> {
+    let path = addr.strip_prefix(UNIX_SOCKET_PREFIX)?;
+    Some(if path.is_empty() {
+        Err(format!("{addr:?} has no path; write it as unix:/absolute/path"))
+    } else if !path.starts_with('/') {
+        Err(format!("{addr:?} is not an absolute path; write it as unix:/absolute/path"))
+    } else if path.len() > MAX_UNIX_SOCKET_PATH {
+        Err(format!(
+            "the socket path {path} is {} bytes long, and the kernel takes at most {MAX_UNIX_SOCKET_PATH}",
+            path.len()
+        ))
+    } else {
+        Ok(std::path::Path::new(path))
+    })
+}
+
 /// Whether `url` is plain `http://` to a host that is not loopback — i.e.
 /// a bearer/join/admin token sent to it would cross a network in clear
 /// (security review S6; spec §7 assumes TLS termination in front of the
@@ -265,6 +294,21 @@ pub fn is_plaintext_http_to_remote_host(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- unix_socket_path ----
+
+    #[test]
+    fn a_unix_address_is_an_absolute_path_the_kernel_takes() {
+        assert_eq!(unix_socket_path("unix:/run/a/admin.sock"), Some(Ok(std::path::Path::new("/run/a/admin.sock"))));
+        assert_eq!(unix_socket_path("127.0.0.1:47821"), None);
+        assert_eq!(unix_socket_path("http://127.0.0.1:47821"), None);
+        for bad in ["unix:", "unix:admin.sock", "unix:./admin.sock"] {
+            assert!(unix_socket_path(bad).unwrap().unwrap_err().contains("unix:/absolute/path"), "{bad}");
+        }
+        let of_len = |n: usize| format!("unix:/{}", "a".repeat(n - 1));
+        assert!(unix_socket_path(&of_len(MAX_UNIX_SOCKET_PATH)).unwrap().is_ok());
+        assert!(unix_socket_path(&of_len(MAX_UNIX_SOCKET_PATH + 1)).unwrap().unwrap_err().contains("at most"));
+    }
 
     // ---- is_plaintext_http_to_remote_host ----
 

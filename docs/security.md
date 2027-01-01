@@ -40,6 +40,16 @@ requests in progress and the node at 4096 and 8192, but a client dripping a
 request body slowly holds one of each of its own for as long as the backend
 allows.
 
+The admin token is the whole mesh, and the admin port carries it in plain
+HTTP: bind that port to a private address and everything on that network can
+reach it. Where what administers the coordinator is on the same host, [a Unix
+socket](coordinator.md#the-admin-api-on-a-unix-socket) takes it off the
+network. Only root and the coordinator's own user can open the socket, and the
+token is still asked for: a container running as the same user id, with the
+directory mounted, could open it too. Keep the directory writable for the
+coordinator's user alone. Whoever else can write there could put a socket of
+their own in its place and be handed the token.
+
 ## When a machine is lost or compromised
 
 ```sh

@@ -1,9 +1,54 @@
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+
+/// Where the admin API listens: an address, or a Unix socket in place of it
+/// (PLAN.md M56). One or the other, so that a socket takes the admin API off
+/// the network for good.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdminListen {
+    Tcp(SocketAddr),
+    Unix(PathBuf),
+}
+
+/// What [`AdminListen`] is when nothing is set.
+pub const DEFAULT_ADMIN_LISTEN_ADDR: &str = "127.0.0.1:47821";
+
+impl std::str::FromStr for AdminListen {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, String> {
+        match wireserve_types::unix_socket_path(raw) {
+            Some(path) => path.map(|p| Self::Unix(p.to_path_buf())),
+            None => raw.parse().map(Self::Tcp).map_err(|_| raw.to_string()),
+        }
+    }
+}
+
+/// As `WIRESERVE_ADMIN_LISTEN_ADDR` has it.
+impl std::fmt::Display for AdminListen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tcp(addr) => write!(f, "{addr}"),
+            Self::Unix(path) => write!(f, "{}{}", wireserve_types::UNIX_SOCKET_PREFIX, path.display()),
+        }
+    }
+}
+
+impl AdminListen {
+    /// As `wireserve-admin --coordinator-url` takes it.
+    #[must_use]
+    pub fn url(&self) -> String {
+        match self {
+            Self::Tcp(addr) => format!("http://{addr}"),
+            Self::Unix(_) => self.to_string(),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Config {
     pub listen_addr: SocketAddr,
-    pub admin_listen_addr: SocketAddr,
+    pub admin_listen_addr: AdminListen,
     pub admin_token: String,
     pub db_path: String,
     pub net_v4_cidr: String,
@@ -123,7 +168,7 @@ pub enum ConfigError {
          overlays hand out) are deliberately not accepted as private here: that range is \
          also used by ISPs on real WAN links, so it cannot be treated as inherently \
          internal. Bind this listener to loopback and reach it from inside the host \
-         instead."
+         instead, or to a Unix socket (unix:/absolute/path)."
     )]
     AdminListenerNotPrivate(SocketAddr),
 }
@@ -143,8 +188,7 @@ impl Config {
         // firewall it. A proxy on another host, or a container publishing
         // the port, sets this explicitly (the image does).
         let listen_addr = env_or("WIRESERVE_LISTEN_ADDR", DEFAULT_LISTEN_ADDR)?;
-        let admin_listen_addr = env_or("WIRESERVE_ADMIN_LISTEN_ADDR", "127.0.0.1:47821")?;
-        validate_admin_listener(admin_listen_addr)?;
+        let admin_listen_addr = admin_listen_from(std::env::var("WIRESERVE_ADMIN_LISTEN_ADDR").ok().as_deref())?;
 
         let db_path = resolve_db_path();
         let state_dir = std::path::Path::new(&db_path)
@@ -702,6 +746,19 @@ fn env_parse_or<T: std::str::FromStr>(key: &'static str, default: T) -> Result<T
     }
 }
 
+/// `WIRESERVE_ADMIN_LISTEN_ADDR`, checked. A socket is on no network, so the
+/// rule for addresses has nothing to say about it.
+fn admin_listen_from(raw: Option<&str>) -> Result<AdminListen, ConfigError> {
+    let listen: AdminListen = raw
+        .unwrap_or(DEFAULT_ADMIN_LISTEN_ADDR)
+        .parse()
+        .map_err(|e| ConfigError::Invalid("WIRESERVE_ADMIN_LISTEN_ADDR", e))?;
+    if let AdminListen::Tcp(addr) = listen {
+        validate_admin_listener(addr)?;
+    }
+    Ok(listen)
+}
+
 /// The admin listener must never be reachable from an untrusted network,
 /// independent of the token check (spec §4.0) — enforced here as a hard
 /// startup failure, not merely documented operator guidance.
@@ -916,6 +973,23 @@ mod tests {
     fn the_node_api_listens_on_loopback_unless_told_otherwise() {
         let addr: SocketAddr = DEFAULT_LISTEN_ADDR.parse().unwrap();
         assert!(addr.ip().is_loopback());
+    }
+
+    #[test]
+    fn the_admin_api_listens_on_an_address_or_a_socket() {
+        let default = admin_listen_from(None).unwrap();
+        assert_eq!(default, AdminListen::Tcp("127.0.0.1:47821".parse().unwrap()));
+        assert_eq!(default.url(), "http://127.0.0.1:47821");
+        let socket = admin_listen_from(Some("unix:/run/ws/admin.sock")).unwrap();
+        assert_eq!(socket, AdminListen::Unix("/run/ws/admin.sock".into()));
+        assert_eq!((socket.to_string(), socket.url()), ("unix:/run/ws/admin.sock".into(), "unix:/run/ws/admin.sock".into()));
+
+        assert!(matches!(admin_listen_from(Some("0.0.0.0:47821")), Err(ConfigError::AdminListenerNotPrivate(_))));
+        let too_long = format!("unix:/{}", "a".repeat(200));
+        for bad in ["", "unix:", "unix:admin.sock", "/run/admin.sock", too_long.as_str()] {
+            let err = admin_listen_from(Some(bad)).unwrap_err();
+            assert!(err.to_string().contains("WIRESERVE_ADMIN_LISTEN_ADDR"), "{err}");
+        }
     }
 
     #[test]

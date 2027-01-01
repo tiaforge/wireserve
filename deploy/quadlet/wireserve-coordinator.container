@@ -39,7 +39,9 @@ PublishPort=0.0.0.0:47820:47820/udp
 # INSIDE the container (spec §4.0: never 0.0.0.0), so a PublishPort for
 # it would forward to a port nothing listens on. Reach it with
 # `podman exec <container> wireserve-admin ...`, which runs inside the
-# container's own network namespace.
+# container's own network namespace. For something on the host that
+# administers it, put the admin API on a Unix socket in a mounted
+# directory: docs/coordinator.md, "The admin API on a Unix socket".
 Volume=wireserve-coordinator-data:/var/lib/wireserve
 
 [Service]

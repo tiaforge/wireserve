@@ -154,3 +154,74 @@ token in the volume by itself:
 ```sh
 podman exec wireserve-coordinator wireserve-admin node list
 ```
+
+## The admin API on a Unix socket
+
+Something on the host that administers a coordinator in a container would
+need the admin port on a private address of a network the two share. A Unix
+socket in a mounted directory does without the network:
+
+```sh
+WIRESERVE_ADMIN_LISTEN_ADDR=unix:/absolute/path/admin.sock
+```
+
+The socket replaces the admin port; there is never both. `wireserve-admin`
+takes the same form, as `--coordinator-url unix:/path`, in
+`WIRESERVE_COORDINATOR_URL`, or in `~/.config/wireserve-admin/coordinator_url`.
+It still needs the admin token.
+
+The socket has mode 0600 and belongs to the user the coordinator runs as, so
+only that user and root can open it. The coordinator neither creates nor
+changes its directory, which has to exist and be writable for that user (and
+should be for nobody else). A socket left behind by a crash is replaced at the
+next start. If something still answers on it, or the path is not a socket, the
+coordinator refuses to start.
+
+**In a container**, mount a directory of its own for it, not the one with the
+database: that one holds the admin token, and the coordinator closes it to
+everyone else.
+
+```sh
+sudo mkdir -p /srv/wireserve-admin
+sudo podman run -d --name wireserve-coordinator \
+    -p 127.0.0.1:47820:47820 \
+    -v wireserve-coordinator-data:/var/lib/wireserve \
+    -v /srv/wireserve-admin:/run/wireserve:U \
+    -e WIRESERVE_ADMIN_LISTEN_ADDR=unix:/run/wireserve/admin.sock \
+    ghcr.io/tiaforge/wireserve-coordinator:$VERSION
+```
+
+`:U` has Podman give the directory to the image's `wireserve` user; with
+Docker, `chown` it to that user's id (`docker run --rm --entrypoint id <image>`
+shows it). With SELinux, add `,Z`. On the host the socket belongs to that same
+number, whichever user has it there, so root can open it, and so can another
+container that runs as that id and mounts the directory:
+
+```sh
+sudo wireserve-admin --coordinator-url unix:/srv/wireserve-admin/admin.sock node list
+```
+
+It asks for the admin token (`podman exec wireserve-coordinator cat
+/var/lib/wireserve/coordinator-secrets.env` shows it). With rootless Podman
+the id is one of your subordinate ids, so run it as `podman unshare
+wireserve-admin …`. Inside the container `podman exec wireserve-coordinator
+wireserve-admin node list` keeps working as it is: it goes by the
+coordinator's own `WIRESERVE_ADMIN_LISTEN_ADDR`.
+
+**Under systemd**, the shipped unit lets the coordinator write only to its
+state directory, so `unix:/var/lib/wireserve-coordinator/admin.sock` works as
+it is. For a path under `/run`, have systemd make the directory with
+`sudo systemctl edit wireserve-coordinator`:
+
+```ini
+[Service]
+RuntimeDirectory=wireserve-coordinator
+RuntimeDirectoryMode=0700
+```
+
+and use `unix:/run/wireserve-coordinator/admin.sock`. `wireserve-admin` then
+needs `sudo`. To run it with no flags, set the address in
+`/etc/wireserve/coordinator.env` and run `sudo wireserve-coordinator install
+--reconfigure --admin-user root`, which saves the socket and the admin key for
+root. `--reconfigure` keeps a socket it finds; to go back to the port, comment
+the line out.
