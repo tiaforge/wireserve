@@ -903,6 +903,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_address_approved_before_is_held_when_it_goes_while_waiting_for_review() {
+        // PLAN.md M55: waiting again (#315) takes the approval, not what
+        // phones were exported with while it stood.
+        for path in ["withdrawn", "denied", "revoked", "deleted"] {
+            let db = Db::open_in_memory_for_test();
+            let x = node_with_id(&db, "x", "hx").await;
+            let y = node_with_id(&db, "y", "hy").await;
+            let mode = ApprovalMode::RequireApproval;
+            {
+                let mut conn = db.conn.lock().await;
+                upsert_for_node(&mut conn, x, &[mapped("a", &["80"])], mode, RANGE).unwrap();
+                approve(&conn, x, "a", RANGE).unwrap();
+            }
+            device(&db, "phone", true).await;
+            let mut conn = db.conn.lock().await;
+            let a = vip_of(&conn, "a").unwrap();
+            upsert_for_node(&mut conn, x, &[mapped("a", &["80", "443:192.168.1.1:80"])], mode, RANGE).unwrap();
+            assert!(row_for_name(&conn, "a").unwrap().unwrap().is_awaiting_review());
+            assert_eq!(vip_of(&conn, "a").as_deref(), Some(a.as_str()), "kept while it waits");
+            match path {
+                "withdrawn" => drop(upsert_for_node(&mut conn, x, &[], mode, RANGE).unwrap()),
+                "denied" => assert_eq!(deny(&conn, x, "a", None).unwrap(), DenyOutcome::Denied),
+                "revoked" => crate::db::nodes::revoke(&conn, x).unwrap(),
+                _ => crate::db::nodes::delete_node(&conn, x).unwrap(),
+            }
+            let by = (path != "deleted").then_some(x);
+            assert_eq!(held(&conn), [(a.clone(), by, vec!["phone".to_string()])], "{path}");
+            upsert_for_node(&mut conn, y, &[mapped("b", &["80"])], mode, RANGE).unwrap();
+            assert_ne!(vip_of(&conn, "b").unwrap(), a, "{path}: another node's service does not get it");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_address_never_approved_is_let_go_at_once() {
+        let db = Db::open_in_memory_for_test();
+        let x = node_with_id(&db, "x", "hx").await;
+        device(&db, "phone", true).await;
+        let conn = &mut *db.conn.lock().await;
+        for path in ["denied", "revoked", "deleted"] {
+            upsert_for_node(conn, x, &[mapped("p", &["80"])], ApprovalMode::RequireApproval, RANGE).unwrap();
+            match path {
+                "denied" => assert_eq!(deny(conn, x, "p", None).unwrap(), DenyOutcome::Denied),
+                "revoked" => crate::db::nodes::revoke(conn, x).unwrap(),
+                _ => crate::db::nodes::delete_node(conn, x).unwrap(),
+            }
+            assert!(held(conn).is_empty(), "{path}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_range_left_with_only_held_addresses_gives_none() {
         let db = Db::open_in_memory_for_test();
         let x = node_with_id(&db, "x", "hx").await; // .1
