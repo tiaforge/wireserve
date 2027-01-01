@@ -11,7 +11,7 @@ use nftables::expr::{
     BinaryOperation, CTDir, Expression, Fib, FibFlag, FibResult, Meta, MetaKey, NamedExpression, Payload, PayloadBase, PayloadField,
     PayloadRaw, Prefix, Range, SetItem, CT,
 };
-use nftables::schema::{Chain, NfCmd, NfListObject, NfObject, Nftables, Rule, Table};
+use nftables::schema::{Chain, FlushObject, NfCmd, NfListObject, NfObject, Nftables, Rule, Table};
 use nftables::stmt::{Accept, Drop, JumpTarget, Limit, Mangle, Match, NATFamily, Operator, Reject, RejectType, Statement, TProxy, NAT};
 use nftables::types::{NfChainPolicy, NfChainType, NfFamily, NfHook};
 use wireserve_types::{FirewallBackend, Forwarding, PhoneRelayRules, PortMap, ReflexiveRules, Proto, RelayForward, ServiceRule, Sources};
@@ -125,12 +125,21 @@ pub struct PhoneDivert {
     state: Mutex<DivertState>,
 }
 
+/// How many indexes no longer live may keep their rules until the next
+/// apply. Past it `phone-idx` is rewritten at once: a flood of new indexes
+/// would otherwise make each later rule, and each packet that walks the
+/// chain, dearer (PLAN.md M55).
+const MAX_STALE: usize = 64;
+
 #[derive(Default)]
 struct DivertState {
     indexes: std::collections::BTreeSet<u32>,
     /// The table the last apply wrote phone rules into, and their divert
     /// port; `None` while this node relays no phones.
     active: Option<(String, u16)>,
+    /// How many indexes were dropped since the last apply, or the last time
+    /// `phone-idx` was rewritten: their rules are still there.
+    stale: usize,
 }
 
 impl PhoneDivert {
@@ -147,9 +156,10 @@ impl PhoneDivert {
         match self.nft.apply(&batch) {
             Ok(()) => {
                 if let Some(applied) = last.as_mut() {
-                    let mut all = applied.objects.to_vec();
-                    all.extend(objects);
-                    applied.objects = all.into();
+                    // In place: the batch is this process's own, and a
+                    // copy of it for each index would cost more the more
+                    // there are.
+                    applied.objects.to_mut().extend(objects);
                 }
             }
             // The next apply writes it with the rest.
@@ -158,11 +168,35 @@ impl PhoneDivert {
     }
 
     /// Keeps only `live`: an index no longer listed is left out of the
-    /// next apply. Until then its packets still reach the sorter, which
-    /// hands them back to the kernel.
+    /// next apply, or once [`MAX_STALE`] of them are, if that is sooner.
+    /// Until then its packets still reach the sorter, which hands them back
+    /// to the kernel.
     pub fn retain(&self, live: &[u32]) {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let live: std::collections::BTreeSet<u32> = live.iter().copied().collect();
+        let before = state.indexes.len();
         state.indexes.retain(|i| live.contains(i));
+        state.stale += before - state.indexes.len();
+        if state.stale < MAX_STALE {
+            return;
+        }
+        let Some((table, divert_port)) = state.active.clone() else { return };
+        // In one transaction, so no live session is without its rules.
+        let rules: Vec<_> = state.indexes.iter().flat_map(|index| phone_index_rules(&table, divert_port, *index)).collect();
+        let mut objects = vec![flush_chain(&table, PHONE_IDX_CHAIN)];
+        objects.extend(rules.iter().cloned());
+        match self.nft.apply(&Nftables { objects: objects.into() }) {
+            Ok(()) => {
+                state.stale = 0;
+                if let Some(applied) = last.as_mut() {
+                    let all = applied.objects.to_mut();
+                    all.retain(|o| !matches!(o, NfObject::CmdObject(NfCmd::Add(NfListObject::Rule(r))) if r.chain == PHONE_IDX_CHAIN));
+                    all.extend(rules);
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "could not take the rules of ended phone sessions out at once"),
+        }
     }
 
     /// The indexes diverted now.
@@ -462,6 +496,26 @@ fn ungranted_exit_packets(t: &str, ifname: &str, clients: Option<&[Ipv4Addr]>) -
     }
     expr.push(Statement::Drop(None::<Drop>));
     rule(t, FORWARD_CHAIN, expr)
+}
+
+/// An exit's flow that one of the host's own rules sends somewhere else
+/// (PLAN.md M55): a port Docker publishes on the host's public address leads
+/// to the container. `exit-mark` looks at the destination before that
+/// rewrite, so the flow counted as one to the internet, and nobody had
+/// approved the container as a service. Refused wherever it leads, since
+/// where that is can't be told from the rules, and ahead of the accept for
+/// established flows, so that one open from before is cut too.
+fn redirected_exit_packets(t: &str, ifname: &str) -> NfObject<'static> {
+    rule(t, FORWARD_CHAIN, vec![
+        iifname_is(ifname),
+        has_bit(ct("mark", None), EXIT_MARK),
+        Statement::Match(Match {
+            left: ct("status", None),
+            right: Expression::String("dnat".into()),
+            op: Operator::IN,
+        }),
+        Statement::Drop(None::<Drop>),
+    ])
 }
 
 fn iifname_is_not(ifname: &str) -> Statement<'static> {
@@ -810,6 +864,15 @@ fn regular_chain(table: &str, name: &'static str) -> NfObject<'static> {
     })))
 }
 
+fn flush_chain(table: &str, name: &'static str) -> NfObject<'static> {
+    NfObject::CmdObject(NfCmd::Flush(FlushObject::Chain(Chain {
+        family: NfFamily::INet,
+        table: Cow::Owned(table.to_string()),
+        name: name.into(),
+        ..Chain::default()
+    })))
+}
+
 fn rule(table: &str, chain: &'static str, expr: Vec<Statement<'static>>) -> NfObject<'static> {
     NfObject::CmdObject(NfCmd::Add(NfListObject::Rule(Rule {
         family: NfFamily::INet,
@@ -1034,6 +1097,9 @@ pub(crate) fn apply_batch_with(
     // are an exit's once the device is no longer its client.
     let exit = exit_chains(t, ifname, forwarding);
     objects.extend(ungranted_service_packets(t, FORWARD_CHAIN, ifname));
+    if !exit.is_empty() {
+        objects.push(redirected_exit_packets(t, ifname));
+    }
     objects.push(ungranted_exit_packets(t, ifname, (!exit.is_empty()).then_some(forwarding.exit.as_slice())));
     objects.push(rule(t, FORWARD_CHAIN, vec![iifname_is(ifname), established_or_related(), accept()]));
     if !mapped.is_empty() {
@@ -1294,6 +1360,7 @@ impl FirewallBackend for NftablesBackend {
                     .as_ref()
                     .filter(|_| forwarding.relay_self.is_some())
                     .map(|p| (table_name(&self.ifname), p.divert_port));
+                state.stale = 0;
                 *last = Some(batch);
                 Ok(())
             }
@@ -2061,6 +2128,35 @@ mod tests {
         assert!(lines.contains(&guard), "missing `{guard}` in:\n{listing}");
     }
 
+    /// What a flood leaves behind: indexes replaced again and again do not
+    /// pile up as rules, neither in the kernel nor in the batch a restore
+    /// replays, while the live one stays diverted throughout.
+    #[test]
+    fn kernel_replaced_phone_indexes_do_not_pile_up_as_rules() {
+        if !crate::platform::linux::netns::reexec("platform::linux::nftables::tests::kernel_replaced_phone_indexes_do_not_pile_up_as_rules") {
+            return;
+        }
+        let mut fw = NftablesBackend::new("wg0").unwrap();
+        fw.apply(&[], &Forwarding { phone_relay: Some(phones(vec![])), ..fwd(&[]) }).unwrap();
+        let divert = fw.phone_divert();
+        let listed = || {
+            let out = std::process::Command::new("nft").args(["list", "chain", "inet", "wireserve.wg0", "phone-idx"]).output().unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        divert.add(0x0102_0304);
+        for i in 0..300 {
+            divert.add(1000 + i);
+            divert.retain(&[1000 + i, 0x0102_0304]);
+            let rules = listed();
+            assert_eq!(rules.matches("0x4030201 tproxy").count(), 2, "the live session's two rules:\n{rules}");
+            assert!(rules.matches("tproxy").count() <= 2 * (MAX_STALE + 2), "after {i}:\n{rules}");
+        }
+        assert_eq!(divert.indexes(), vec![1299, 0x0102_0304]);
+        let before = listed();
+        assert!(restore(&fw.nft, &fw.last_applied()).unwrap());
+        assert_eq!(normalised_lines(&listed()), normalised_lines(&before), "a restore puts back the same");
+    }
+
     /// The reflexive probe's rule (PLAN.md M50) is accepted by a real
     /// kernel, and takes exactly a probe's size and magic off the WireGuard
     /// port.
@@ -2275,6 +2371,9 @@ mod tests {
     ///   masqueraded, since that host cannot route to a mesh address;
     /// - it does not reach the LAN host, although forwarding and routing
     ///   would carry it there: private destinations are not the internet;
+    /// - nor does it reach what the host forwards its own public address to,
+    ///   as Docker does for a published port, or anything else a DNAT of the
+    ///   host's leads to (PLAN.md M55);
     /// - the internet host cannot open a connection into the mesh through
     ///   the guarded interface, even with a route to it.
     #[test]
@@ -2302,7 +2401,10 @@ mod tests {
              nsenter -t {internet} -n sh -euc 'ip link set lo up; ip addr add 203.0.113.2/24 dev i0; ip link set i0 up'
              nsenter -t {lan} -n sh -euc 'ip link set lo up; ip addr add 192.168.1.2/24 dev l0; ip link set l0 up; ip route add 100.90.0.0/24 via 192.168.1.1'
              echo 0 > /proc/sys/net/ipv4/conf/all/forwarding
-             for i in wg0 eth0 lan0; do echo 1 > /proc/sys/net/ipv4/conf/$i/forwarding; done"
+             for i in wg0 eth0 lan0; do echo 1 > /proc/sys/net/ipv4/conf/$i/forwarding; done
+             nft 'add table ip nat; add chain ip nat pre {{ type nat hook prerouting priority dstnat; }}
+               add rule ip nat pre ip daddr 203.0.113.1 dnat to 192.168.1.2
+               add rule ip nat pre ip daddr 203.0.113.50 dnat to 203.0.113.2'"
         );
         let out = std::process::Command::new("sh").args(["-euc", &setup]).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -2322,6 +2424,8 @@ mod tests {
         };
         let to_internet = ping(client, "203.0.113.2");
         let to_lan = ping(client, "192.168.1.2");
+        let to_published = ping(client, "203.0.113.1");
+        let to_redirected = ping(client, "203.0.113.50");
         let _ = std::process::Command::new("nsenter")
             .args(["-t", &internet.to_string(), "-n", "ip", "route", "add", "100.90.0.0/24", "via", "203.0.113.1"])
             .status();
@@ -2332,6 +2436,8 @@ mod tests {
         }
         assert!(to_internet, "the client must reach the internet host, masqueraded");
         assert!(!to_lan, "an exit must not forward to a private address");
+        assert!(!to_published, "nor to one the host's own address is forwarded to");
+        assert!(!to_redirected, "nor anywhere else the host redirects to");
         assert!(!into_mesh, "the guarded interface must not let anything new into the mesh");
     }
 
@@ -2555,8 +2661,19 @@ d, a = s.recvfrom(4); s.sendto(d, a)"
                 {"drop": null},
             ])
         );
+        // And those the host redirects, just as far ahead.
+        assert_eq!(
+            fwd_rules[established_at - 2],
+            json!([
+                iif("wg0"),
+                {"match": {"op": "==", "left": {"&": [{"ct": {"key": "mark"}}, EXIT_MARK]}, "right": EXIT_MARK}},
+                {"match": {"op": "in", "left": {"ct": {"key": "status"}}, "right": "dnat"}},
+                {"drop": null},
+            ])
+        );
         // `exit off`, or the device moved to another exit: all of them.
         let off = rules_in(&as_json(&apply_batch("wg0", &[], &exit_fwd(&[]))), "wireserve-fwd");
+        let established_at = off.iter().position(|r| *r == json!([iif("wg0"), established(), {"accept": null}])).unwrap();
         assert_eq!(off[established_at - 1], no_exit_left());
     }
 

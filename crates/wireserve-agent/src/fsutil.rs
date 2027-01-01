@@ -4,9 +4,10 @@
 //! crash mid-write can never leave a half-written file in place — a
 //! `rename()` within the same filesystem is atomic.
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// Error codes that mean "this directory will not let me do the
 /// rename-based dance, but the target file itself may still be writable"
@@ -113,6 +114,33 @@ fn write_in_place(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let mut f = OpenOptions::new().write(true).truncate(true).open(path)?;
     f.write_all(contents)?;
     f.sync_all()
+}
+
+/// The lock file every instance takes to edit the hosts file, in the state
+/// root. Only root (on Windows, administrators) can open it, so nobody else
+/// can hold it (PLAN.md M55).
+pub const HOSTS_LOCK: &str = "hosts.lock";
+
+/// How long to wait for [`HOSTS_LOCK`]. Another agent holds it for one
+/// write of a small file.
+pub const HOSTS_LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// Takes an exclusive lock on `file`, or gives up at `deadline` with a
+/// `TimedOut` error naming `path`. Tries at least once. The daemon edits the
+/// hosts file from its main loop, so no wait may be without an end.
+pub fn lock_until(file: &File, path: &Path, deadline: Instant) -> std::io::Result<()> {
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            Err(TryLockError::WouldBlock) => return Err(lock_timeout(path)),
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+    }
+}
+
+pub fn lock_timeout(path: &Path) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, format!("another process keeps {} locked", path.display()))
 }
 
 #[cfg(test)]

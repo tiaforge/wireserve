@@ -19,6 +19,9 @@
 //!    session token for that service, which its terminator keeps in a
 //!    cookie of its own.
 //!
+//! Ticket and token name the service's declaration too (PLAN.md M55), so
+//! neither is good once the name is another node's.
+//!
 //! A token lasts until the person's groups are due to be fetched again
 //! (`WIRESERVE_OIDC_REFRESH_SECS`, as for device owners); then the
 //! terminator renews it (`POST /sign-in/renew`), and the coordinator asks
@@ -160,10 +163,18 @@ pub struct StartQuery {
     bind: Option<String>,
 }
 
-/// A service a sign-in can be for: `fqdn` names it under the service
-/// domain, it is approved and served with TLS now; and the identity
-/// provider's groups its grants name.
-async fn sign_in_service(state: &AppState, fqdn: &str) -> Result<Option<(String, Vec<String>)>, DbError> {
+/// A service a sign-in can be for.
+struct SignInService {
+    name: String,
+    /// Which declaration of the name (PLAN.md M55).
+    declaration: String,
+    /// The identity provider's groups its grants name.
+    groups: Vec<String>,
+}
+
+/// The service a sign-in to `fqdn` is for: `fqdn` names it under the service
+/// domain, and it is approved and served with TLS now.
+async fn sign_in_service(state: &AppState, fqdn: &str) -> Result<Option<SignInService>, DbError> {
     let Some(domain) = state.config.service_domain.as_deref() else {
         return Ok(None);
     };
@@ -190,7 +201,7 @@ async fn sign_in_service(state: &AppState, fqdn: &str) -> Result<Option<(String,
             _ => None,
         })
         .collect();
-    Ok(Some((service.name, groups)))
+    Ok(Some(SignInService { name: service.name, declaration: service.declaration_id, groups }))
 }
 
 fn admitted(person: &[String], service: &[String]) -> bool {
@@ -294,10 +305,10 @@ pub(super) async fn signed_in(state: &AppState, oidc: &Oidc, identity: Identity,
     };
     // Nothing is kept for someone the service does not admit (PLAN.md
     // #313): no session, no refresh token, no login cookie.
-    if !admitted(&identity.groups, &service.1) {
+    if !admitted(&identity.groups, &service.groups) {
         let who = identity.email.as_deref().or(identity.name.as_deref()).unwrap_or(&identity.sub);
         let hint = "To use another account, sign out at your login server first, then open the service again.";
-        return with_cookies(not_admitted(fqdn, &identity.sub, who, &service.0, hint), &[flow_cookie]);
+        return with_cookies(not_admitted(fqdn, &identity.sub, who, &service.name, hint), &[flow_cookie]);
     }
     let now = Utc::now();
     let id = crate::tokengen::generate("");
@@ -341,20 +352,21 @@ async fn go_back(
     state: &AppState,
     s: &sessions::Session,
     fqdn: &str,
-    service: &(String, Vec<String>),
+    service: &SignInService,
     to: &str,
     bind: &str,
     login_cookie: Option<String>,
 ) -> Response {
     let mut cookies: Vec<String> = login_cookie.into_iter().collect();
     cookies.push(clear_flow(state));
-    if !admitted(&s.groups, &service.1) {
+    if !admitted(&s.groups, &service.groups) {
         let who = s.email.as_deref().or(s.name.as_deref()).unwrap_or(&s.sub);
         let hint = "To use another account: <a href=\"signed-out\">sign out here</a>, and at your login server.";
-        return with_cookies(not_admitted(fqdn, &s.sub, who, &service.0, hint), &cookies);
+        return with_cookies(not_admitted(fqdn, &s.sub, who, &service.name, hint), &cookies);
     }
     let ticket = crate::tokengen::generate(session::TICKET_PREFIX);
-    let stored = sessions::create_ticket(&*state.db.conn.lock().await, &wireserve_types::hash_token(&ticket), &s.id, fqdn, to, bind);
+    let hash = wireserve_types::hash_token(&ticket);
+    let stored = sessions::create_ticket(&*state.db.conn.lock().await, &hash, &s.id, (fqdn, &service.declaration), to, bind);
     if let Err(e) = stored {
         tracing::error!(error = %e, "sign-in: could not store the ticket");
         return pages::problem(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong on our side. Try again.");
@@ -509,16 +521,24 @@ fn expires(oidc: &Oidc, s: &sessions::Session, now: DateTime<Utc>) -> DateTime<U
     }
 }
 
-/// A session token for `s` at `fqdn`. Kept under the size a browser keeps:
-/// past it, only the groups some grant names go in, then only the ones this
-/// service's grants name.
-async fn token(state: &AppState, oidc: &Oidc, s: &sessions::Session, fqdn: &str, granted: Option<&[String]>) -> Result<String, DbError> {
+/// A session token for `s` at this `declaration` of `fqdn`. Kept under the
+/// size a browser keeps: past it, only the groups some grant names go in,
+/// then only the ones this service's grants name.
+async fn token(
+    state: &AppState,
+    oidc: &Oidc,
+    s: &sessions::Session,
+    fqdn: &str,
+    declaration: String,
+    granted: Option<&[String]>,
+) -> Result<String, DbError> {
     let mut claims = session::Session {
         sid: s.id.clone(),
         sub: s.sub.clone(),
         email: s.email.clone(),
         groups: s.groups.clone(),
         aud: fqdn.to_string(),
+        decl: Some(declaration),
         exp: expires(oidc, s, Utc::now()).timestamp(),
     };
     let mut signed = session::sign(&oidc.signing_key, &claims);
@@ -543,7 +563,8 @@ async fn token(state: &AppState, oidc: &Oidc, s: &sessions::Session, fqdn: &str,
 }
 
 /// The service `fqdn`, if it is `node`'s own and approved — the only node
-/// whose terminator may redeem, renew or end a session there.
+/// whose terminator may redeem, renew or end a session there. Answers with
+/// the id of its declaration, the only one those sessions may name.
 async fn own_service(state: &AppState, node: &crate::db::nodes::NodeRow, fqdn: &str) -> Result<String, AppError> {
     let domain = state.config.service_domain.as_deref().ok_or_else(|| AppError::Conflict("no service domain is set".into()))?;
     let name = fqdn
@@ -553,7 +574,7 @@ async fn own_service(state: &AppState, node: &crate::db::nodes::NodeRow, fqdn: &
         .ok_or_else(|| AppError::Forbidden(format!("{fqdn} is not a service name under {domain}")))?;
     let service = services::find_by_name(&*state.db.conn.lock().await, name)?;
     match service {
-        Some(s) if s.node_id == node.id && s.is_approved() => Ok(s.name),
+        Some(s) if s.node_id == node.id && s.is_approved() => Ok(s.declaration_id),
         _ => {
             tracing::warn!(event = "sign_in_refused", node_name = %node.name, fqdn = %fqdn, "a node asked about a service that is not its own");
             Err(AppError::Forbidden(format!("{fqdn}: that service is not this node's")))
@@ -605,7 +626,9 @@ pub async fn redeem(
     let oidc = enabled(&state)?;
     limit(&state.redeem_limiter, &node)?;
     let fqdn = body.fqdn.to_ascii_lowercase();
-    own_service(&state, &node, &fqdn).await?;
+    // Read before the node is looked at again below, so a rejoin in between
+    // is noticed there: a token made for the new id never goes to the old key.
+    let declaration = own_service(&state, &node, &fqdn).await?;
     let taken = {
         // The node as it stands now, under the lock the ticket is taken
         // under: the row `BearerNode` read is from before the body came,
@@ -614,7 +637,7 @@ pub async fn redeem(
         if BearerNode::recheck(&conn, &headers, &node)?.is_none() {
             return Ok(outlived(&node));
         }
-        sessions::take_ticket(&conn, &wireserve_types::hash_token(&body.ticket), &fqdn)?
+        sessions::take_ticket(&conn, &wireserve_types::hash_token(&body.ticket), &fqdn, &declaration)?
     };
     let Some(sessions::Ticket { session_id: id, to, bind }) = taken else {
         return Err(AppError::Gone("this sign-in link was used already, or is too old".into()));
@@ -632,8 +655,8 @@ pub async fn redeem(
         Fresh::Unavailable => return Err(AppError::Unavailable("the identity provider cannot be reached".into())),
     };
     tracing::info!(event = "session_redeemed", node_name = %node.name, service = %fqdn, sub = %s.sub);
-    let granted = sign_in_service(&state, &fqdn).await?.map(|(_, g)| g);
-    Ok(Json(SessionAnswer { token: token(&state, &oidc, &s, &fqdn, granted.as_deref()).await?, to: Some(to) }).into_response())
+    let granted = sign_in_service(&state, &fqdn).await?.map(|s| s.groups);
+    Ok(Json(SessionAnswer { token: token(&state, &oidc, &s, &fqdn, declaration, granted.as_deref()).await?, to: Some(to) }).into_response())
 }
 
 /// The answer to a request whose node token was revoked or replaced while
@@ -650,18 +673,32 @@ pub struct TokenBody {
     pub token: String,
 }
 
+/// A session a node holds a token for, at its own service.
+struct Held {
+    fqdn: String,
+    declaration: String,
+    id: String,
+}
+
 /// The session a token a node holds names, if the coordinator signed it for
-/// that node's own service `fqdn` — expired or not.
-async fn held_session(state: &AppState, oidc: &Oidc, node: &crate::db::nodes::NodeRow, body: &TokenBody) -> Result<(String, String), AppError> {
+/// that node's own service `fqdn` — expired or not. One naming another
+/// declaration is over there (PLAN.md M55): another node's, from before the
+/// name was this one's, or this node's own from before it rejoined. Only
+/// there: the person's session itself goes on.
+async fn held_session(state: &AppState, oidc: &Oidc, node: &crate::db::nodes::NodeRow, body: &TokenBody) -> Result<Held, AppError> {
     let fqdn = body.fqdn.to_ascii_lowercase();
-    own_service(state, node, &fqdn).await?;
+    let declaration = own_service(state, node, &fqdn).await?;
     let claims = session::verify(&oidc.signing_key.verifying_key(), &body.token)
         .map_err(|e| AppError::Forbidden(format!("not a session token of this coordinator's: {e}")))?;
     if claims.aud != fqdn {
         tracing::warn!(event = "sign_in_refused", node_name = %node.name, fqdn = %fqdn, aud = %claims.aud, "a node presented another service's session token");
         return Err(AppError::Forbidden("that token is for another service".into()));
     }
-    Ok((fqdn, claims.sid))
+    if !claims.is_for(&fqdn, Some(&declaration)) {
+        tracing::info!(event = "sign_in_of_another_declaration", node_name = %node.name, service = %fqdn, sub = %claims.sub);
+        return Err(AppError::Gone("signed out".into()));
+    }
+    Ok(Held { fqdn, declaration, id: claims.sid })
 }
 
 /// `POST /sign-in/renew`.
@@ -673,18 +710,19 @@ pub async fn renew(
 ) -> Result<Response, AppError> {
     let oidc = enabled(&state)?;
     limit(&state.sign_in_limiter, &node)?;
-    let (fqdn, id) = held_session(&state, &oidc, &node, &body).await?;
-    // As in `redeem`, before the session is touched or refreshed for it.
+    // As in `redeem`, before the session is touched or refreshed for it. A
+    // rejoin after this gives the service a new id, which its token lacks.
     if BearerNode::recheck(&*state.db.conn.lock().await, &headers, &node)?.is_none() {
         return Ok(outlived(&node));
     }
+    let Held { fqdn, declaration, id } = held_session(&state, &oidc, &node, &body).await?;
     let s = match freshen(&state, &oidc, &id).await? {
         Fresh::Live(s) => s,
         Fresh::Ended => return Err(AppError::Gone("signed out".into())),
         Fresh::Unavailable => return Err(AppError::Unavailable("the identity provider cannot be reached".into())),
     };
-    let granted = sign_in_service(&state, &fqdn).await?.map(|(_, g)| g);
-    Ok(Json(SessionAnswer { token: token(&state, &oidc, &s, &fqdn, granted.as_deref()).await?, to: None }).into_response())
+    let granted = sign_in_service(&state, &fqdn).await?.map(|s| s.groups);
+    Ok(Json(SessionAnswer { token: token(&state, &oidc, &s, &fqdn, declaration, granted.as_deref()).await?, to: None }).into_response())
 }
 
 /// `POST /sign-in/end`: a service's sign-out ends the whole session.
@@ -695,7 +733,7 @@ pub async fn end(
 ) -> Result<StatusCode, AppError> {
     let oidc = enabled(&state)?;
     limit(&state.sign_in_limiter, &node)?;
-    let (fqdn, id) = held_session(&state, &oidc, &node, &body).await?;
+    let Held { fqdn, id, .. } = held_session(&state, &oidc, &node, &body).await?;
     let conn = state.db.conn.lock().await;
     if let Some(s) = sessions::find(&conn, &id)? {
         sessions::remove(&conn, &id)?;

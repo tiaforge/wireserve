@@ -9,7 +9,7 @@
 //! look superficially similar. A little duplicated HTTP boilerplate between
 //! the two crates is the intended shape here, not an oversight.
 
-use reqwest::blocking::{Client, Response};
+use reqwest::blocking::{Client, ClientBuilder, Response};
 use reqwest::StatusCode;
 use wireserve_types::{
     AdminPeersResponse, AdminServicesResponse, CreateNodeRequest, CreateNodeResponse,
@@ -26,6 +26,9 @@ pub enum ClientError {
         status: StatusCode,
         message: String,
     },
+    /// A `unix:` coordinator URL that leads nowhere (PLAN.md M56).
+    #[error("{0}")]
+    Socket(String),
 }
 
 pub struct AdminClient {
@@ -40,7 +43,11 @@ pub struct AdminClient {
 /// a client without a system trust store — see the coordinator Dockerfile
 /// note on `ca-certificates`).
 fn http_client() -> Client {
-    Client::builder()
+    build(Client::builder())
+}
+
+fn build(builder: ClientBuilder) -> Client {
+    builder
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .expect("failed to build HTTP client (is a system CA trust store installed?)")
@@ -54,6 +61,50 @@ impl AdminClient {
             base_url: base_url.into(),
             admin_token: admin_token.into(),
         }
+    }
+
+    /// The client for a coordinator URL as the user gives it: `http(s)://…`,
+    /// or `unix:/path` for a coordinator with its admin API on a socket.
+    pub fn for_url(url: &str, admin_token: &str) -> Result<Self, ClientError> {
+        match wireserve_types::unix_socket_path(url) {
+            None => Ok(Self::new(url, admin_token)),
+            Some(Ok(path)) => Self::on_socket(path, admin_token),
+            Some(Err(e)) => Err(ClientError::Socket(e)),
+        }
+    }
+
+    #[cfg(unix)]
+    fn on_socket(path: &std::path::Path, admin_token: &str) -> Result<Self, ClientError> {
+        // Tried once here, because reqwest would name only the made-up URL
+        // below, and not being allowed to open it is the likely mistake.
+        std::os::unix::net::UnixStream::connect(path).map_err(|e| {
+            let hint = match e.kind() {
+                std::io::ErrorKind::PermissionDenied => {
+                    " — only root and the user the coordinator runs as can open it; try sudo"
+                }
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => " — is the coordinator running?",
+                _ => "",
+            };
+            ClientError::Socket(format!("could not connect to the coordinator's admin socket {}: {e}{hint}", path.display()))
+        })?;
+        // Neither a proxy nor another address has any business here: the token
+        // goes to the socket and nowhere else.
+        let builder = Client::builder().unix_socket(path).no_proxy().redirect(reqwest::redirect::Policy::none());
+        Ok(Self {
+            http: build(builder),
+            // Only fills the Host header; the connection is the socket's.
+            base_url: "http://localhost".into(),
+            admin_token: admin_token.into(),
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn on_socket(path: &std::path::Path, _admin_token: &str) -> Result<Self, ClientError> {
+        Err(ClientError::Socket(format!(
+            "can't use the admin socket {}: wireserve-admin has no Unix sockets on this system; \
+             give an http:// or https:// URL",
+            path.display()
+        )))
     }
 
     fn url(&self, path: &str) -> String {

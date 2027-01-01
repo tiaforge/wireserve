@@ -27,6 +27,10 @@ pub struct ServiceRow {
     /// Its node said its backend reads the identity headers (PLAN.md #326,
     /// migration 0027): its terminated 443 is for people who sign in.
     pub always_sign_in: bool,
+    /// This declaration's own id, which sign-in sessions name (PLAN.md M55,
+    /// migration 0032): random, made with the row, kept while it lives, and
+    /// replaced when its node rejoins.
+    pub declaration_id: String,
 }
 
 impl ServiceRow {
@@ -119,6 +123,7 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ServiceRow> {
             .get::<_, Option<String>>("approved_ports")?
             .map(|json| serde_json::from_str(&json).unwrap_or_default()),
         always_sign_in: row.get("always_sign_in")?,
+        declaration_id: row.get("declaration_id")?,
     })
 }
 
@@ -544,6 +549,10 @@ pub fn holds(conn: &Connection) -> Result<Vec<Hold>, DbError> {
 /// which takes its own back first: phones that are not up to date send it
 /// to that node anyway. When only held addresses are left, the service gets
 /// none, and the log names the devices to refresh.
+///
+/// It stays held until the service that took it is approved (PLAN.md M55):
+/// one nobody approved lets go of its address without a hold of its own, so
+/// its node could otherwise free it by declaring and withdrawing.
 fn assign_vip(tx: &Connection, node_id: i64, name: &str, vip_range: &str) -> Result<(), DbError> {
     let (has, denied): (Option<String>, bool) = tx.query_row(
         "SELECT vip4, approved_at IS NULL AND denied_at IS NOT NULL FROM services WHERE node_id = ?1 AND name = ?2",
@@ -563,7 +572,6 @@ fn assign_vip(tx: &Connection, node_id: i64, name: &str, vip_range: &str) -> Res
                 "UPDATE services SET vip4 = ?1 WHERE node_id = ?2 AND name = ?3",
                 rusqlite::params![vip.to_string(), node_id, name],
             )?;
-            tx.execute("DELETE FROM released_service_addresses WHERE vip4 = ?1", [vip.to_string()])?;
             tracing::info!(event = "service_address_assigned", service = %name, vip4 = %vip);
         }
         Err(crate::ipam::IpamError::Exhausted) if !holds.is_empty() => {
@@ -586,6 +594,16 @@ fn assign_vip(tx: &Connection, node_id: i64, name: &str, vip_range: &str) -> Res
             "no address left for a service; it stays reachable at its node's address only"
         ),
     }
+    end_hold(tx, node_id, name)
+}
+
+/// The address of `name` is no longer held, if `name` is approved.
+fn end_hold(tx: &Connection, node_id: i64, name: &str) -> Result<(), DbError> {
+    tx.execute(
+        "DELETE FROM released_service_addresses \
+         WHERE vip4 = (SELECT vip4 FROM services WHERE node_id = ?1 AND name = ?2 AND approved_at IS NOT NULL)",
+        rusqlite::params![node_id, name],
+    )?;
     Ok(())
 }
 
@@ -657,6 +675,8 @@ pub fn approve(conn: &Connection, node_id: i64, name: &str, vip_range: &str) -> 
     )?;
     // Approved after a denial, it has no address yet.
     assign_vip(&tx, node_id, name, vip_range)?;
+    // Or it took back a held one while it waited.
+    end_hold(&tx, node_id, name)?;
     super::grants::promote_declared_group(&tx, name)?;
     tx.commit()?;
     Ok(ApproveOutcome::Approved)
@@ -762,6 +782,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_declaration_keeps_its_id_until_it_is_withdrawn_or_its_node_rejoins() {
+        // PLAN.md M55.
+        let db = Db::open_in_memory_for_test();
+        let id = node_with_id(&db, "n1", "h1").await;
+        let mut conn = db.conn.lock().await;
+        let mode = ApprovalMode::RequireApproval;
+        let id_of = |conn: &Connection| row_for_name(conn, "web").unwrap().unwrap().declaration_id;
+        upsert_for_node(&mut conn, id, &[mapped("web", &["80"])], mode, RANGE).unwrap();
+        let first = id_of(&conn);
+        approve(&conn, id, "web", RANGE).unwrap();
+        upsert_for_node(&mut conn, id, &[mapped("web", &["80", "443"])], mode, RANGE).unwrap();
+        deny(&conn, id, "web", None).unwrap();
+        approve(&conn, id, "web", RANGE).unwrap();
+        assert_eq!(id_of(&conn), first, "changed, reviewed, denied, approved: still the same declaration");
+
+        crate::db::nodes::reissue_join_token(&conn, id, "h-again", None).unwrap();
+        let rejoined = id_of(&conn);
+        assert_ne!(rejoined, first);
+        upsert_for_node(&mut conn, id, &[], mode, RANGE).unwrap();
+        upsert_for_node(&mut conn, id, &[mapped("web", &["80"])], mode, RANGE).unwrap();
+        assert!(![first, rejoined].contains(&id_of(&conn)), "declared afresh");
+    }
+
+    #[tokio::test]
     async fn withdrawing_a_service_frees_its_address() {
         let db = Db::open_in_memory_for_test();
         let id = node_with_id(&db, "n1", "h1").await;
@@ -859,6 +903,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_held_address_stays_held_until_the_service_that_took_it_is_approved() {
+        // PLAN.md M55: else its node could free it by declaring something
+        // nobody approves and withdrawing that.
+        let db = Db::open_in_memory_for_test();
+        let x = node_with_id(&db, "x", "hx").await;
+        let y = node_with_id(&db, "y", "hy").await;
+        device(&db, "phone", true).await;
+        let mut conn = db.conn.lock().await;
+        let mode = ApprovalMode::RequireApproval;
+        upsert_for_node(&mut conn, x, &[mapped("a", &["80"])], mode, RANGE).unwrap();
+        approve(&conn, x, "a", RANGE).unwrap();
+        let a = vip_of(&conn, "a").unwrap();
+        upsert_for_node(&mut conn, x, &[], mode, RANGE).unwrap();
+
+        upsert_for_node(&mut conn, x, &[mapped("b", &["80"])], mode, RANGE).unwrap();
+        assert_eq!(vip_of(&conn, "b").unwrap(), a, "its own node takes it back");
+        upsert_for_node(&mut conn, x, &[], mode, RANGE).unwrap();
+        upsert_for_node(&mut conn, y, &[mapped("c", &["80"])], mode, RANGE).unwrap();
+        assert_ne!(vip_of(&conn, "c").unwrap(), a, "b was never approved, and the phones still know a");
+
+        upsert_for_node(&mut conn, x, &[mapped("b", &["80"])], mode, RANGE).unwrap();
+        approve(&conn, x, "b", RANGE).unwrap();
+        assert!(held(&conn).is_empty(), "approved: b's now");
+    }
+
+    #[tokio::test]
     async fn a_device_never_exported_or_revoked_counts_as_it_should() {
         let db = Db::open_in_memory_for_test();
         let x = node_with_id(&db, "x", "hx").await;
@@ -900,6 +970,56 @@ mod tests {
         assert_eq!(held(&conn), [(a.clone(), Some(x), vec!["phone".to_string()])], "revoked: its services go, and are held");
         crate::db::nodes::delete_node(&conn, x).unwrap();
         assert_eq!(held(&conn), [(a, None, vec!["phone".to_string()])], "deleted: held for nobody in particular");
+    }
+
+    #[tokio::test]
+    async fn an_address_approved_before_is_held_when_it_goes_while_waiting_for_review() {
+        // PLAN.md M55: waiting again (#315) takes the approval, not what
+        // phones were exported with while it stood.
+        for path in ["withdrawn", "denied", "revoked", "deleted"] {
+            let db = Db::open_in_memory_for_test();
+            let x = node_with_id(&db, "x", "hx").await;
+            let y = node_with_id(&db, "y", "hy").await;
+            let mode = ApprovalMode::RequireApproval;
+            {
+                let mut conn = db.conn.lock().await;
+                upsert_for_node(&mut conn, x, &[mapped("a", &["80"])], mode, RANGE).unwrap();
+                approve(&conn, x, "a", RANGE).unwrap();
+            }
+            device(&db, "phone", true).await;
+            let mut conn = db.conn.lock().await;
+            let a = vip_of(&conn, "a").unwrap();
+            upsert_for_node(&mut conn, x, &[mapped("a", &["80", "443:192.168.1.1:80"])], mode, RANGE).unwrap();
+            assert!(row_for_name(&conn, "a").unwrap().unwrap().is_awaiting_review());
+            assert_eq!(vip_of(&conn, "a").as_deref(), Some(a.as_str()), "kept while it waits");
+            match path {
+                "withdrawn" => drop(upsert_for_node(&mut conn, x, &[], mode, RANGE).unwrap()),
+                "denied" => assert_eq!(deny(&conn, x, "a", None).unwrap(), DenyOutcome::Denied),
+                "revoked" => crate::db::nodes::revoke(&conn, x).unwrap(),
+                _ => crate::db::nodes::delete_node(&conn, x).unwrap(),
+            }
+            let by = (path != "deleted").then_some(x);
+            assert_eq!(held(&conn), [(a.clone(), by, vec!["phone".to_string()])], "{path}");
+            upsert_for_node(&mut conn, y, &[mapped("b", &["80"])], mode, RANGE).unwrap();
+            assert_ne!(vip_of(&conn, "b").unwrap(), a, "{path}: another node's service does not get it");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_address_never_approved_is_let_go_at_once() {
+        let db = Db::open_in_memory_for_test();
+        let x = node_with_id(&db, "x", "hx").await;
+        device(&db, "phone", true).await;
+        let conn = &mut *db.conn.lock().await;
+        for path in ["denied", "revoked", "deleted"] {
+            upsert_for_node(conn, x, &[mapped("p", &["80"])], ApprovalMode::RequireApproval, RANGE).unwrap();
+            match path {
+                "denied" => assert_eq!(deny(conn, x, "p", None).unwrap(), DenyOutcome::Denied),
+                "revoked" => crate::db::nodes::revoke(conn, x).unwrap(),
+                _ => crate::db::nodes::delete_node(conn, x).unwrap(),
+            }
+            assert!(held(conn).is_empty(), "{path}");
+        }
     }
 
     #[tokio::test]

@@ -239,6 +239,7 @@ mod tests {
             denied_reason: None,
             approved_ports: None,
             always_sign_in: false,
+            declaration_id: "d1".into(),
         };
         let info = service_info(&svc, &n, 180, false);
         assert!(info.online);
@@ -258,6 +259,7 @@ mod tests {
             denied_reason: None,
             approved_ports: None,
             always_sign_in: false,
+            declaration_id: "d1".into(),
         };
         let fanned = service_info(&svc, &n, 180, false);
         assert_eq!(fanned.ports[0].addr, None);

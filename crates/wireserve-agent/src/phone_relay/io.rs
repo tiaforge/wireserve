@@ -330,7 +330,9 @@ fn run(io: &Sockets, pool: &OnceLock<Vec<UdpSocket>>, listen_port: u16, sorter: 
                     // A node index learned from this packet is diverted
                     // before the packet goes on: the phone's answer to it
                     // would otherwise beat its rule to the kernel's own
-                    // WireGuard, which drops it. Outside the sorter's lock:
+                    // WireGuard, which drops it. Every node's packets wait
+                    // for it, so the sorter limits how many one node can
+                    // bring about (PLAN.md M55). Outside the sorter's lock:
                     // this takes the firewall's.
                     for index in new {
                         divert.add(index);
@@ -940,6 +942,127 @@ mod tests {
             let _ = s.kill();
             let _ = s.wait();
         }
+    }
+
+    /// One relayed node starting handshakes as fast as it can (PLAN.md
+    /// M55), with the real thread and the real firewall: another node's
+    /// handshakes still reach the phone at once, its session still carries
+    /// the phone's packets, and the rules the flood leaves are few.
+    #[test]
+    fn kernel_a_flooding_node_does_not_hold_up_another_nodes_phone() {
+        use crate::phone_relay::packet::tests::{forged_initiation, forged_response, End};
+        use crate::phone_relay::sorter::{INDEX_BURST, INDEX_EVERY};
+        use wireserve_types::{FirewallBackend, Forwarding, PhoneRelayRules};
+
+        if !crate::platform::linux::netns::reexec("phone_relay::io::tests::kernel_a_flooding_node_does_not_hold_up_another_nodes_phone") {
+            return;
+        }
+        let mut space = std::process::Command::new("unshare").args(["-n", "sleep", "60"]).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let phone_ns = space.id();
+        // The nodes' mesh addresses are this host's own, on `lo`.
+        let setup = format!(
+            "ip link set lo up
+             for a in 2 5 6; do ip addr add 100.90.0.$a/32 dev lo; done
+             ip link add eth0 type veth peer name p0 && ip link set p0 netns {phone_ns}
+             ip addr add 203.0.113.1/24 dev eth0 && ip link set eth0 up
+             nsenter -t {phone_ns} -n sh -euc 'ip link set lo up; ip addr add 203.0.113.2/24 dev p0; ip link set p0 up'"
+        );
+        let out = std::process::Command::new("sh").args(["-euc", &setup]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+        let (phone, flooder, nas) = (End::new(1), End::new(2), End::new(3));
+        let mut fw = crate::platform::linux::nftables::NftablesBackend::new("wg0").unwrap();
+        let forwarding = Forwarding {
+            relay_self: Some("100.90.0.2".parse().unwrap()),
+            phone_relay: Some(PhoneRelayRules { listen_port: 51820, divert_port: 42000, mesh_port: 42001, pool: None, indexes: Vec::new() }),
+            ..Forwarding::default()
+        };
+        fw.apply(&[], &forwarding).unwrap();
+        let relay = PhoneRelay::default();
+        let divert: Arc<dyn Divert> = fw.phone_divert();
+        let nodes = vec![("100.90.0.5:51820".parse().unwrap(), flooder.public), ("100.90.0.6:51820".parse().unwrap(), nas.public)];
+        let mesh: SocketAddrV4 = "100.90.0.2:42001".parse().unwrap();
+        relay.configure(Some(Config { listen_port: 51820, divert_port: 42000, mesh, pool: None, nodes, devices: vec![phone.public] }), &divert).unwrap();
+
+        let socket = |addr: &str| {
+            let s = UdpSocket::bind(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            s
+        };
+        let (at_flooder, at_nas) = (socket("100.90.0.5:51820"), socket("100.90.0.6:51820"));
+        let at_phone = std::thread::spawn(move || {
+            enter(phone_ns);
+            let s = UdpSocket::bind("203.0.113.2:40000").unwrap();
+            s.connect("203.0.113.1:51820").unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            s
+        })
+        .join()
+        .unwrap();
+        // How long the first packet `wanted` takes to reach `s`.
+        let arrives = |s: &UdpSocket, wanted: &[u8]| -> Option<Duration> {
+            let (mut buf, start) = ([0u8; 2048], Instant::now());
+            while start.elapsed() < Duration::from_secs(2) {
+                if s.recv(&mut buf).is_ok_and(|n| buf[..n] == *wanted) {
+                    return Some(start.elapsed());
+                }
+            }
+            None
+        };
+        // A session with each node, so both know where the phone is.
+        for (s, node, index) in [(&at_flooder, &flooder, 10), (&at_nas, &nas, 20)] {
+            let init = forged_initiation(index, &node.public);
+            at_phone.send(&init).unwrap();
+            arrives(s, &init).expect("the phone's handshake reaches the node");
+            let resp = forged_response(index + 1, index, &phone.public);
+            s.send_to(&resp, mesh).unwrap();
+            arrives(&at_phone, &resp).expect("and the answer the phone");
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let flood = {
+            let (stop, public) = (Arc::clone(&stop), phone.public);
+            std::thread::spawn(move || {
+                let mut sent = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    at_flooder.send_to(&forged_initiation(1000 + sent, &public), mesh).unwrap();
+                    sent += 1;
+                    std::thread::sleep(Duration::from_micros(500));
+                }
+                sent
+            })
+        };
+        let start = Instant::now();
+        let mut took = Vec::new();
+        for i in 0..12u32 {
+            std::thread::sleep(Duration::from_millis(500));
+            let init = forged_initiation(300 + i, &phone.public);
+            at_nas.send_to(&init, mesh).unwrap();
+            took.push(arrives(&at_phone, &init));
+            let mut data = vec![0u8; 32];
+            (data[0], data[4]) = (4, 21);
+            data[8..12].copy_from_slice(&i.to_le_bytes());
+            at_phone.send(&data).unwrap();
+            took.push(arrives(&at_nas, &data));
+        }
+        let apply = Instant::now();
+        fw.apply(&[], &forwarding).unwrap();
+        let apply = apply.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        let (sent, seconds) = (flood.join().unwrap(), start.elapsed().as_secs_f64());
+        let diverted = fw.phone_divert().indexes().len();
+        let lost = took.iter().filter(|t| t.is_none()).count();
+        let worst = took.iter().flatten().max().copied().unwrap_or_default();
+        eprintln!("{sent} initiations in {seconds:.1} s: {diverted} indexes diverted; {lost} of another node's {} packets lost, the others took at most {worst:?}; an apply took {apply:?}", took.len());
+        relay.configure(None, &divert).unwrap();
+        let _ = space.kill();
+        let _ = space.wait();
+        assert!(sent > 2 * INDEX_BURST, "a flood: {sent}");
+        assert!(lost == 0 && worst < Duration::from_secs(1), "another node's packets took {took:?}");
+        // Those of the last expiry on, and the two nodes' own.
+        let allowed = INDEX_BURST + u32::try_from(2 * EXPIRE_EVERY.as_millis() / INDEX_EVERY.as_millis()).unwrap();
+        assert!(diverted <= usize::try_from(allowed).unwrap(), "{diverted} indexes diverted");
     }
 
     /// PLAN.md #339 with the carrier's own WireGuard in the kernel, not a

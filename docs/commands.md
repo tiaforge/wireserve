@@ -27,7 +27,8 @@ On the coordinator host, as root:
 
 Against the admin port (loopback-only by default; run from the coordinator
 host, or point `--coordinator-url`/`WIRESERVE_COORDINATOR_URL` at it from
-anywhere that can reach it):
+anywhere that can reach it; `unix:/path` for an admin API
+[on a Unix socket](coordinator.md#the-admin-api-on-a-unix-socket)):
 
 | Command | What it does |
 | --- | --- |

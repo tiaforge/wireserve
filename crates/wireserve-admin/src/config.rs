@@ -11,7 +11,8 @@
 //! plain trimmed-text file holding just the token, not a structured
 //! TOML/YAML config, since there's exactly one secret to store. The
 //! coordinator URL and the node-facing register URL follow the same
-//! flag → env → file shape, in their own files.
+//! flag → env → file shape, in their own files. The coordinator URL may be
+//! `unix:/path` in any of them, for an admin API on a Unix socket.
 //!
 //! Every one of these has an `_interactive` counterpart
 //! (`resolve_admin_token_interactive`, etc.) that, if the plain resolver
@@ -171,11 +172,22 @@ fn explicit_coordinator_url(cli_flag: Option<&str>) -> Option<String> {
             return Some(trimmed.to_string());
         }
     }
-    None
+    beside_coordinator_url()
+}
+
+/// Where a coordinator beside this CLI has its admin API, from the variable
+/// that told it: the container image's case, as with
+/// [`coordinator_secrets_token`]. So `podman exec <container>
+/// wireserve-admin ...` follows the admin API wherever it was put, a Unix
+/// socket included (PLAN.md M56), with nothing set a second time.
+fn beside_coordinator_url() -> Option<String> {
+    let listen = std::env::var("WIRESERVE_ADMIN_LISTEN_ADDR").ok().filter(|a| !a.is_empty())?;
+    Some(if listen.starts_with(wireserve_types::UNIX_SOCKET_PREFIX) { listen } else { format!("http://{listen}") })
 }
 
 /// Resolves the coordinator base URL from an explicit CLI flag, the
-/// `WIRESERVE_COORDINATOR_URL` env var, or a saved coordinator-URL file,
+/// `WIRESERVE_COORDINATOR_URL` env var, a saved coordinator-URL file, or the
+/// coordinator's own `WIRESERVE_ADMIN_LISTEN_ADDR` where that is set,
 /// falling back to the admin listener's own compiled-in default address;
 /// trailing slashes are stripped so every caller can safely append a path
 /// starting with `/`.
@@ -445,6 +457,30 @@ mod tests {
             DEFAULT_COORDINATOR_URL
         );
         std::env::remove_var("WIRESERVE_COORDINATOR_URL_FILE");
+    }
+
+    #[test]
+    fn a_socket_is_a_coordinator_url_wherever_one_is_given() {
+        let _g = ENV_LOCK.lock().unwrap();
+        std::env::remove_var("WIRESERVE_COORDINATOR_URL");
+        std::env::set_var("WIRESERVE_COORDINATOR_URL_FILE", "/nonexistent/path/for/test");
+        // Beside a coordinator: where that one was told to listen.
+        std::env::set_var("WIRESERVE_ADMIN_LISTEN_ADDR", "127.0.0.1:5000");
+        assert_eq!(resolve_coordinator_url(None).unwrap(), "http://127.0.0.1:5000");
+        std::env::set_var("WIRESERVE_ADMIN_LISTEN_ADDR", "unix:/run/beside.sock");
+        assert_eq!(resolve_coordinator_url(None).unwrap(), "unix:/run/beside.sock");
+        // Anything said to this CLI itself comes first.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("coordinator_url");
+        std::fs::write(&file, "unix:/run/file.sock\n").unwrap();
+        std::env::set_var("WIRESERVE_COORDINATOR_URL_FILE", &file);
+        assert_eq!(resolve_coordinator_url(None).unwrap(), "unix:/run/file.sock");
+        std::env::set_var("WIRESERVE_COORDINATOR_URL", "unix:/run/env.sock");
+        assert_eq!(resolve_coordinator_url(None).unwrap(), "unix:/run/env.sock");
+        assert_eq!(resolve_coordinator_url(Some("unix:/run/flag.sock")).unwrap(), "unix:/run/flag.sock");
+        for k in ["WIRESERVE_ADMIN_LISTEN_ADDR", "WIRESERVE_COORDINATOR_URL", "WIRESERVE_COORDINATOR_URL_FILE"] {
+            std::env::remove_var(k);
+        }
     }
 
     #[test]

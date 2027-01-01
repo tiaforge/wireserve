@@ -1077,7 +1077,10 @@ fn remove_leftover_interfaces(chosen: &str, previous: Option<&str>, private_key:
 /// interface, firewall, hosts block," but the original implementation did
 /// only the last two; the socket and lingering secrets in state were also
 /// flagged). Every step best-effort: a failure partway through (e.g. the
-/// interface already gone) must not stop the rest from running.
+/// interface already gone) must not stop the rest from running. That goes
+/// for waiting too: the hosts file comes first, so the names are gone before
+/// what they point at, and gives up after seconds when someone keeps it
+/// locked (PLAN.md M55).
 #[allow(clippy::too_many_arguments)]
 async fn teardown_everything<F: FirewallBackend>(
     fw: &mut F,

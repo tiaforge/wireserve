@@ -193,12 +193,15 @@ pub fn run(args: InstallArgs) -> Result<(), InstallError> {
     let answers = if mode == Mode::Upgrade {
         None
     } else {
+        let current = env_before.as_deref().map(Current::from_env_file).unwrap_or_default();
+        let admin_on_socket = current.admin_socket.is_some();
         let asker = Asker {
             interactive,
             given: args.given(),
-            current: env_before.as_deref().map(Current::from_env_file).unwrap_or_default(),
+            current,
             sudo_user: std::env::var("SUDO_USER").ok().filter(|u| !u.is_empty() && u != "root"),
-            port_free: &port_free,
+            // With the admin API on a socket, the port above is nobody's.
+            port_free: &|ip, port| port_free(ip, port, !admin_on_socket),
             is_local: &is_local_address,
             user_exists: &|name| lookup_user(name).is_some(),
         };
@@ -393,6 +396,15 @@ fn pregenerate_secrets(env_text: &str, state_dir: &Path, uid: u32, gid: u32) -> 
     Ok(())
 }
 
+/// `WIRESERVE_ADMIN_LISTEN_ADDR` as the env file has it, if it is set.
+/// Without the quotes systemd allows around a value: taken for part of it,
+/// they would hide that it is a socket.
+pub(crate) fn admin_listen(env_text: &str) -> Option<String> {
+    envfile::get(env_text, "WIRESERVE_ADMIN_LISTEN_ADDR")
+        .map(|v| v.trim_matches(['"', '\'']).to_string())
+        .filter(|v| !v.is_empty())
+}
+
 /// The admin key as the running coordinator uses it: set in the env file,
 /// or else generated into the state directory.
 pub(crate) fn admin_token(env_text: &str, state_dir: &Path) -> Option<String> {
@@ -433,7 +445,7 @@ fn save_admin_config(user: &str, answers: &Answers, env_text: &str, state_dir: &
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
         .env(admin_config::TOKEN_ENV, token)
         .env(admin_config::REGISTER_URL_ENV, &answers.public_url)
-        .env(admin_config::COORDINATOR_URL_ENV, format!("http://{}", answers.admin_addr()))
+        .env(admin_config::COORDINATOR_URL_ENV, answers.admin_listen().url())
         .current_dir(&home)
         .uid(uid)
         .gid(gid)
@@ -500,14 +512,17 @@ pub(crate) fn systemctl_ok(args: &[&str]) -> bool {
     std::process::Command::new("systemctl").args(args).status().is_ok_and(|s| s.success())
 }
 
-/// Whether the node port (TCP on `ip`, UDP on every address) and the admin
-/// port above it (TCP on loopback) are free.
-fn port_free(ip: IpAddr, port: u16) -> Result<(), String> {
+/// Whether the node port (TCP on `ip`, UDP on every address) and, with
+/// `admin_too`, the admin port above it (TCP on loopback) are free.
+fn port_free(ip: IpAddr, port: u16, admin_too: bool) -> Result<(), String> {
     let wildcard = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
     std::net::TcpListener::bind(SocketAddr::new(ip, port))
         .map_err(|e| format!("TCP port {port} is not free ({e})"))?;
     std::net::UdpSocket::bind(SocketAddr::new(wildcard, port))
         .map_err(|e| format!("UDP port {port} is not free ({e})"))?;
+    if !admin_too {
+        return Ok(());
+    }
     let admin = port + 1;
     std::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), admin))
         .map_err(|e| format!("port {admin}, which the admin side uses, is not free ({e})"))?;
@@ -618,7 +633,9 @@ fn print_next_steps(answers: &Answers, service_user: &str, state_dir: &Path) {
     println!("     open    TCP 443        (the web server; what your machines connect to)");
     println!("     open    UDP {port:<10} (optional: helps machines behind home routers)");
     println!("     CLOSED  TCP {port:<10} (unencrypted; only the web server may reach it)");
-    println!("     CLOSED  TCP {:<10} (admin; this machine only, and it never listens elsewhere)", port + 1);
+    if answers.admin_socket.is_none() {
+        println!("     CLOSED  TCP {:<10} (admin; this machine only, and it never listens elsewhere)", port + 1);
+    }
     if let WebServer::Elsewhere { proxy_ip, listen_ip } = answers.web_server {
         println!("   The coordinator listens on {listen_ip}, so allow TCP {port} there from {proxy_ip} only.");
     }
@@ -631,6 +648,11 @@ fn print_next_steps(answers: &Answers, service_user: &str, state_dir: &Path) {
             println!("   It needs the admin key from {}/coordinator-secrets.env", state_dir.display());
             println!("   (`sudo grep WIRESERVE_ADMIN_TOKEN` it).");
         }
+    }
+    if answers.admin_socket.is_some() && answers.admin_user.as_deref() != Some("root") {
+        println!("   The admin API is on a socket only root and `{service_user}` can open. To run");
+        println!("   `sudo wireserve-admin` with no flags, save the admin key for root:");
+        println!("     sudo wireserve-coordinator install --reconfigure --admin-user root");
     }
     println!();
     print!("{RESPONDER_HINT}");
@@ -677,6 +699,7 @@ mod tests {
             port: 47820,
             approval: true,
             admin_user: None,
+            admin_socket: None,
         };
         let text = envfile::apply(ENV_EXAMPLE, &a.env_changes());
         assert!(text.starts_with(ENV_EXAMPLE.trim_end()));
@@ -729,6 +752,7 @@ mod tests {
             port: 48000,
             approval: true,
             admin_user: None,
+            admin_socket: None,
         };
         assert_eq!(caddy_block(&a), "mesh.example.com {\n\treverse_proxy 127.0.0.1:48000\n}\n");
         a.web_server = WebServer::Elsewhere {

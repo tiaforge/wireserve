@@ -25,7 +25,12 @@ Type=simple
 EnvironmentFile=-/etc/wireserve/agent.env
 EnvironmentFile=-/etc/wireserve/agent-%i.env
 
-ExecStartPre=+/bin/sh -c 'test -e /run/xtables.lock || : > /run/xtables.lock'
+# See wireserve-agent.service.
+ExecStartPre=+/bin/sh -c 'umask 077; : >> /run/xtables.lock; chmod 600 /run/xtables.lock'
+# The lock the instances share for editing /etc/hosts (PLAN.md M55), which
+# this unit's sandbox lets it lock but not create. Root-only: whoever can
+# open it can hold it. Not worth failing to start over (`-`).
+ExecStartPre=-+/bin/sh -c 'umask 077; : >> /var/lib/wireserve/hosts.lock'
 ExecStart=/usr/local/bin/wireserve --instance %i daemon
 Restart=on-failure
 RestartSec=2s

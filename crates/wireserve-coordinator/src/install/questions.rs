@@ -9,6 +9,9 @@
 
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+
+use crate::config::AdminListen;
 
 use super::envfile::{self, Change};
 
@@ -33,6 +36,9 @@ pub struct Answers {
     pub approval: bool,
     /// The local user to save `wireserve-admin`'s settings for, if any.
     pub admin_user: Option<String>,
+    /// The Unix socket the admin API is on, if `coordinator.env` has it on
+    /// one. Never asked about, only kept (PLAN.md M56).
+    pub admin_socket: Option<PathBuf>,
 }
 
 /// What `--flags` said, one field per question. `None` means the flag was
@@ -55,6 +61,9 @@ pub struct Current {
     pub web_server: Option<WebServer>,
     pub port: Option<u16>,
     pub approval: Option<bool>,
+    /// `WIRESERVE_ADMIN_LISTEN_ADDR` when it names a Unix socket, as written
+    /// and not yet checked.
+    pub admin_socket: Option<String>,
 }
 
 impl Current {
@@ -71,6 +80,7 @@ impl Current {
             web_server,
             port: listen.map(|a| a.port()),
             approval: envfile::get(text, "WIRESERVE_REQUIRE_SERVICE_APPROVAL").and_then(|v| v.parse().ok()),
+            admin_socket: super::admin_listen(text).filter(|a| a.starts_with(wireserve_types::UNIX_SOCKET_PREFIX)),
         }
     }
 }
@@ -85,10 +95,14 @@ impl Answers {
     }
 
     /// The admin listener sits one above the node port, as the two
-    /// built-in defaults (47820/47821) already do. Loopback always.
+    /// built-in defaults (47820/47821) already do. Loopback always, unless
+    /// the operator has put it on a socket.
     #[must_use]
-    pub fn admin_addr(&self) -> SocketAddr {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), self.port + 1)
+    pub fn admin_listen(&self) -> AdminListen {
+        match &self.admin_socket {
+            Some(path) => AdminListen::Unix(path.clone()),
+            None => AdminListen::Tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), self.port + 1)),
+        }
     }
 
     /// The env-file edits these answers stand for. Names, the sign-in and
@@ -104,7 +118,7 @@ impl Answers {
         vec![
             ("WIRESERVE_PUBLIC_URL", Change::Set(self.public_url.clone())),
             ("WIRESERVE_LISTEN_ADDR", Change::Set(self.listen_addr().to_string())),
-            ("WIRESERVE_ADMIN_LISTEN_ADDR", Change::Set(self.admin_addr().to_string())),
+            ("WIRESERVE_ADMIN_LISTEN_ADDR", Change::Set(self.admin_listen().to_string())),
             ("WIRESERVE_TRUST_PROXY_HEADERS", Change::Set(trust_all.to_string())),
             ("WIRESERVE_TRUSTED_PROXY", trusted_proxy),
             ("WIRESERVE_REQUIRE_SERVICE_APPROVAL", Change::Set(self.approval.to_string())),
@@ -128,7 +142,12 @@ impl Answers {
             "  Port:                 {} (TCP must stay closed to the internet; UDP may be forwarded)\n",
             self.port
         ));
-        s.push_str(&format!("  Admin port:           {} (this machine only)\n", self.admin_addr()));
+        match self.admin_listen() {
+            AdminListen::Tcp(addr) => s.push_str(&format!("  Admin port:           {addr} (this machine only)\n")),
+            AdminListen::Unix(path) => {
+                s.push_str(&format!("  Admin socket:         {} (root and {service_user} only)\n", path.display()));
+            }
+        }
         s.push_str(&format!(
             "  Service approval:     {}\n",
             if self.approval { "on — new services wait for you" } else { "off — new services are shared at once" }
@@ -299,6 +318,7 @@ pub enum AskError {
 
 impl Asker<'_> {
     pub fn ask_all(&self) -> Result<Answers, AskError> {
+        let admin_socket = self.admin_socket()?;
         if self.interactive {
             eprintln!();
             eprintln!("A few questions first. Press Enter to take the answer in [brackets].");
@@ -308,7 +328,18 @@ impl Asker<'_> {
         let port = self.port(&web_server)?;
         let approval = self.approval()?;
         let admin_user = self.admin_user()?;
-        Ok(Answers { public_url, web_server, port, approval, admin_user })
+        Ok(Answers { public_url, web_server, port, approval, admin_user, admin_socket })
+    }
+
+    /// The socket in use now, checked: one the coordinator would refuse to
+    /// start with is said here, not written back.
+    fn admin_socket(&self) -> Result<Option<PathBuf>, AskError> {
+        let Some(raw) = &self.current.admin_socket else { return Ok(None) };
+        match raw.parse() {
+            Ok(AdminListen::Unix(path)) => Ok(Some(path)),
+            Ok(AdminListen::Tcp(_)) => Ok(None),
+            Err(e) => Err(AskError::Invalid(format!("WIRESERVE_ADMIN_LISTEN_ADDR in {}: {e}", super::ENV_DEST))),
+        }
     }
 
     fn public_url(&self) -> Result<String, AskError> {
@@ -588,6 +619,7 @@ mod tests {
             port: 47820,
             approval: true,
             admin_user: Some("tia".into()),
+            admin_socket: None,
         }
     }
 
@@ -645,6 +677,7 @@ mod tests {
                 web_server: Some(a.web_server.clone()),
                 port: Some(a.port),
                 approval: Some(false),
+                admin_socket: None,
             }
         );
     }
@@ -716,6 +749,7 @@ mod tests {
             port: DEFAULT_PORT,
             approval: true,
             admin_user: Some("tia".into()),
+            admin_socket: None,
         });
     }
 
@@ -732,11 +766,33 @@ mod tests {
             web_server: Some(WebServer::Here),
             port: Some(48000),
             approval: Some(false),
+            admin_socket: None,
         };
         let a = asker(Given { approval: Some(true), ..Given::default() }, current).ask_all().unwrap();
         assert_eq!(a.public_url, "https://old.test");
         assert_eq!(a.port, 48000);
         assert!(a.approval, "the flag wins over the current setting");
+    }
+
+    #[test]
+    fn reconfiguring_keeps_the_admin_api_on_its_socket() {
+        for line in ["unix:/run/ws/admin.sock", "\"unix:/run/ws/admin.sock\""] {
+            let text = format!("WIRESERVE_PUBLIC_URL=https://mesh.test\nWIRESERVE_ADMIN_LISTEN_ADDR={line}\n");
+            // A new node port would move a TCP admin listener along with it.
+            let given = Given { port: Some(48000), ..Given::default() };
+            let a = asker(given, Current::from_env_file(&text)).ask_all().unwrap();
+            let after = envfile::apply(&text, &a.env_changes());
+            assert_eq!(envfile::get(&after, "WIRESERVE_ADMIN_LISTEN_ADDR").as_deref(), Some("unix:/run/ws/admin.sock"));
+            assert_eq!(a.admin_listen().url(), "unix:/run/ws/admin.sock", "what wireserve-admin is told");
+            assert!(a.summary("svc").contains("Admin socket:         /run/ws/admin.sock (root and svc only)"));
+        }
+    }
+
+    #[test]
+    fn reconfiguring_stops_at_a_socket_setting_that_can_not_work() {
+        let text = "WIRESERVE_PUBLIC_URL=https://mesh.test\nWIRESERVE_ADMIN_LISTEN_ADDR=unix:admin.sock\n";
+        let err = asker(Given::default(), Current::from_env_file(text)).ask_all().unwrap_err();
+        assert!(err.to_string().contains("WIRESERVE_ADMIN_LISTEN_ADDR"), "{err}");
     }
 
     #[test]

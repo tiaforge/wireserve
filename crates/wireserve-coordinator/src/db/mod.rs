@@ -129,6 +129,8 @@ fn migrations() -> Migrations<'static> {
         M::up(include_str!("../../migrations/0028_one_port_phone_relays.sql")),
         M::up(include_str!("../../migrations/0029_reflexive_responder.sql")),
         M::up(include_str!("../../migrations/0030_agent_version.sql")),
+        M::up(include_str!("../../migrations/0031_hold_addresses_awaiting_review.sql")),
+        M::up(include_str!("../../migrations/0032_declaration_ids.sql")),
     ])
 }
 
@@ -469,6 +471,26 @@ mod tests {
         assert!(row("wait").approved_ports.is_none(), "never approved");
         assert!(row("no").approved_ports.is_none(), "denied");
         assert!(!row("plex").is_awaiting_review() && !row("wait").is_awaiting_review());
+    }
+
+    #[test]
+    fn migration_gives_every_declaration_an_id_of_its_own() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        migrations().to_version(&mut conn, 31).unwrap();
+        conn.execute("INSERT INTO nodes (name, kind, join_token_used) VALUES ('n1', 'agent', 1)", []).unwrap();
+        let declare = |conn: &Connection, name: &str| {
+            conn.execute("INSERT INTO services (node_id, name, port, proto) VALUES (1, ?1, 80, 'tcp')", [name]).unwrap();
+        };
+        declare(&conn, "a");
+        declare(&conn, "b");
+        migrations().to_latest(&mut conn).unwrap();
+        declare(&conn, "c");
+        let ids: std::collections::BTreeSet<String> = ["a", "b", "c"]
+            .iter()
+            .map(|n| crate::db::services::find_by_name(&conn, n).unwrap().unwrap().declaration_id)
+            .collect();
+        assert!(ids.len() == 3 && ids.iter().all(|id| id.len() == 32), "{ids:?}");
     }
 
     #[test]

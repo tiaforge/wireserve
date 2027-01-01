@@ -147,6 +147,26 @@ pub(crate) mod tests {
         packet[covered..covered + 16].copy_from_slice(&tag);
     }
 
+    /// An initiation for the node with public key `node`, as anyone who
+    /// knows that key can make one: a valid `mac1`, nothing else real.
+    pub(crate) fn forged_initiation(sender: u32, node: &[u8; 32]) -> Vec<u8> {
+        let mut p = vec![0u8; INITIATION_LEN];
+        p[0] = 1;
+        p[4..8].copy_from_slice(&sender.to_le_bytes());
+        seal_mac1(&mut p, &mac1_key(node));
+        p
+    }
+
+    /// A response to `initiator`'s handshake, made the same way.
+    pub(crate) fn forged_response(sender: u32, receiver: u32, initiator: &[u8; 32]) -> Vec<u8> {
+        let mut p = vec![0u8; RESPONSE_LEN];
+        p[0] = 2;
+        p[4..8].copy_from_slice(&sender.to_le_bytes());
+        p[8..12].copy_from_slice(&receiver.to_le_bytes());
+        seal_mac1(&mut p, &mac1_key(initiator));
+        p
+    }
+
     /// A small IPv4 packet carried through a session, as data.
     pub(crate) fn data(tunn: &mut Tunn) -> Vec<u8> {
         let mut inner = vec![0u8; 28];

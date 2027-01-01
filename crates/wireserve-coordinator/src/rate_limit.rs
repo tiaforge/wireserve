@@ -201,6 +201,13 @@ impl RateLimiter {
         let _ = self.per_source.record(ip);
     }
 
+    /// Records a failed attempt that came from no address, over the admin
+    /// socket (PLAN.md M56): towards the global budget, and so the delay,
+    /// but on nobody's account.
+    pub fn record_failure_from_nowhere(&self) {
+        self.global.lock().unwrap_or_else(|e| e.into_inner()).record();
+    }
+
     /// Number of source addresses currently tracked — exposed for tests
     /// that pin down the no-growth guarantee above.
     pub fn tracked_sources(&self) -> usize {
@@ -458,6 +465,16 @@ mod tests {
         for h in handles {
             let _ = h.await;
         }
+    }
+
+    #[test]
+    fn a_failure_from_no_address_counts_towards_the_delay_and_against_nobody() {
+        let rl = RateLimiter::with_global_budget(1, 60, 1, 60);
+        rl.record_failure_from_nowhere();
+        assert!(rl.failure_delay().is_none());
+        rl.record_failure_from_nowhere();
+        assert!(rl.failure_delay().is_some());
+        assert_eq!(rl.tracked_sources(), 0);
     }
 
     #[test]

@@ -50,6 +50,12 @@ fn request(method: &str, uri: &str, bearer: &str, from: &str) -> Request<Body> {
     r
 }
 
+/// The same, with `<HOST>` as loose as fail2ban has it: names match too, and
+/// are looked up to ban what they resolve to.
+fn failregex_with_names() -> regex::Regex {
+    regex::Regex::new(&failregex().as_str().replace("[0-9A-Fa-f:.]+", r"[\w\-.:^]+")).unwrap()
+}
+
 #[tokio::test]
 async fn the_shipped_filter_matches_every_failed_authentication_the_coordinator_logs() {
     let buf = Buf::default();
@@ -103,11 +109,23 @@ async fn the_shipped_filter_matches_every_failed_authentication_the_coordinator_
         let _ = router.clone().oneshot(request(method, uri, bearer, from)).await.unwrap();
     }
 
+    // Over the admin socket (PLAN.md M56): no address, and a header that names
+    // one is not believed.
+    let before = buf.0.lock().unwrap().len();
+    let mut local = request("GET", "/admin/peers", "not-the-admin-token", "192.0.2.1:1");
+    local.extensions_mut().remove::<ConnectInfo<std::net::SocketAddr>>();
+    local.headers_mut().insert("x-forwarded-for", "192.0.2.50".parse().unwrap());
+    assert_eq!(router.clone().oneshot(local).await.unwrap().status(), 401);
+    let line = String::from_utf8(buf.0.lock().unwrap().split_off(before)).unwrap();
+    assert!(line.contains(r#"event="auth_failure" via="unix socket" endpoint="admin" reason="bad_admin_token""#), "{line}");
+    assert!(!failregex_with_names().is_match(line.trim_end()), "nobody to ban: {line}");
+
     let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
     let lines: Vec<&str> = log.lines().filter(|l| l.contains("auth_failure")).collect();
     assert_eq!(lines.len(), cases.len(), "one line per failure:\n{log}");
     let re = failregex();
     for (line, (_, uri, _, _, want)) in lines.iter().zip(cases) {
+        assert!(failregex_with_names().is_match(line), "{line}");
         let caps = re.captures(line).unwrap_or_else(|| panic!("the filter does not match {uri}'s line: {line}"));
         assert_eq!(&caps["host"], want, "{line}");
     }

@@ -19,6 +19,7 @@ pub mod login;
 use std::io::IsTerminal;
 use std::path::Path;
 
+use crate::config::AdminListen;
 use crate::install::envfile::{self, Change};
 use crate::install::questions::{self, AskError};
 
@@ -128,17 +129,21 @@ pub struct Admin {
 
 impl Admin {
     fn from_env(env_text: &str) -> Option<Self> {
-        let addr = envfile::get(env_text, "WIRESERVE_ADMIN_LISTEN_ADDR")
-            .filter(|a| !a.is_empty())
-            .unwrap_or_else(|| "127.0.0.1:47821".into());
+        let listen: AdminListen = crate::install::admin_listen(env_text)
+            .unwrap_or_else(|| crate::config::DEFAULT_ADMIN_LISTEN_ADDR.into())
+            .parse()
+            .ok()?;
         let state_dir = crate::install::state_dir(env_text);
         let token = crate::install::admin_token(env_text, Path::new(&state_dir))?;
         let http = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .ok()?;
-        Some(Self { base: format!("http://{addr}"), token, http })
+            .redirect(reqwest::redirect::Policy::none());
+        let (http, base) = match &listen {
+            AdminListen::Tcp(_) => (http, listen.url()),
+            // The host only fills the request's Host header.
+            AdminListen::Unix(path) => (http.no_proxy().unix_socket(path.as_path()), "http://localhost".into()),
+        };
+        Some(Self { base, token, http: http.build().ok()? })
     }
 
     /// `GET` an admin path. `None` when the coordinator does not answer —

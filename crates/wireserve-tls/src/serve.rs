@@ -1187,9 +1187,9 @@ impl Conn {
                 // (PLAN.md M48).
                 if let Some(si) = sign_in.as_ref().filter(|_| crate::sign_in::is_own_path(req.uri().path())) {
                     return Ok(if req.uri().path() == wireserve_types::session::CALLBACK_PATH {
-                        si.callback(req.uri(), req.headers(), &policy.fqdn, peer.ip()).await
+                        si.callback(req.uri(), req.headers(), &policy.fqdn, policy.access.declaration.as_deref(), peer.ip()).await
                     } else {
-                        si.sign_out(req.method(), req.headers(), &policy.fqdn).await
+                        si.sign_out(req.method(), req.headers(), &policy.fqdn, policy.access.declaration.as_deref()).await
                     });
                 }
                 let mut req = req.map(Body::new);
@@ -1471,7 +1471,7 @@ async fn guard(
         let Some(si) = sign_in else {
             return Err(Box::new(crate::sign_in::plain(StatusCode::SERVICE_UNAVAILABLE, "this service's sign-in is not set up here yet")));
         };
-        match si.check(req.method(), req.uri(), req.headers(), &policy.fqdn).await {
+        match si.check(req.method(), req.uri(), req.headers(), &policy.fqdn, access.declaration.as_deref()).await {
             crate::sign_in::Verdict::Allow { session, set_cookie: renewed } => {
                 if !session.groups.iter().any(|g| access.sign_in_groups.contains(g)) {
                     return Err(Box::new(crate::sign_in::plain(StatusCode::FORBIDDEN, "signed in, but not allowed here")));
@@ -3492,6 +3492,36 @@ mod tests {
         next_text(&mut ws3).await;
         shared.routes.write().unwrap().insert(Ipv4Addr::LOCALHOST, Arc::new(Route::new(second)));
         assert!(ws_closed_within(&mut ws3, Duration::from_secs(3)).await, "re-pointed");
+    }
+
+    #[tokio::test]
+    async fn an_open_websocket_is_asked_about_as_its_service_is_declared_now() {
+        // PLAN.md M55: let in with a session for one declaration, over once
+        // the service has another.
+        let dir = tempfile::tempdir().unwrap();
+        let (vip, upstream) = ("10.9.0.50".parse().unwrap(), "127.0.0.1:1".parse().unwrap());
+        let shared = Shared::default();
+        *shared.sign_in.write().unwrap() = Some(Arc::new(sign_in(dir.path())));
+        shared.routes.write().unwrap().insert(vip, Arc::new(Route::new(upstream)));
+        let declared = |id: &str| {
+            let mut policy = restricted("jf.int.test", true);
+            policy.access.declaration = Some(id.into());
+            shared.policies.write().unwrap().insert(vip, Arc::new(policy));
+        };
+        // Good at first, and past its time, as an old socket's is.
+        for exp_in in [60, -1] {
+            let token = crate::sign_in::tests::token_of("jf.int.test", Some("d1"), exp_in, &["family"]);
+            let asked = Request::builder()
+                .uri("/")
+                .header("host", "jf.int.test")
+                .header("cookie", format!("__Host-wireserve-session={token}"))
+                .body(())
+                .unwrap();
+            declared("d1");
+            assert!(still_admitted(&shared, false, vip, upstream, None, &asked).await);
+            declared("d2");
+            assert!(!still_admitted(&shared, false, vip, upstream, None, &asked).await);
+        }
     }
 
     fn forwarding(shared: &Shared) {

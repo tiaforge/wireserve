@@ -23,8 +23,9 @@
 //!
 //! The cookie is `__Host-`: this service's own, never sent to a sibling
 //! under the same domain, so whoever runs one service never sees the
-//! session of another. It is removed from every request before a backend
-//! sees it.
+//! session of another. A token names the service's declaration too (PLAN.md
+//! M55), so one a node that had the name before saw is not good here. The
+//! cookie is removed from every request before a backend sees it.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -72,13 +73,17 @@ enum Renewal {
 /// kept for the requests that waited.
 type Renewed = Arc<tokio::sync::Mutex<Option<Renewal>>>;
 
+/// A session, a service, and the declaration of it.
+type RenewalKey = (String, String, Option<String>);
+
 /// The sign-in as one check-in configured it.
 pub struct SignIn {
     pub settings: wireserve_types::SignIn,
     key: VerifyingKey,
     link: Link,
-    /// Per session and service: one renewal at a time, and its result.
-    renewed: Mutex<HashMap<(String, String), Renewed>>,
+    /// Per session, service and declaration of it: one renewal at a time, and
+    /// its result.
+    renewed: Mutex<HashMap<RenewalKey, Renewed>>,
     /// Per calling address: returns from sign-in in the current minute.
     callbacks: Mutex<HashMap<IpAddr, (Instant, u32)>>,
 }
@@ -100,13 +105,14 @@ impl SignIn {
         Some(Self { settings, key, link, renewed: Mutex::default(), callbacks: Mutex::default() })
     }
 
-    /// Checks the session a request to the service `fqdn` carries.
-    pub async fn check(&self, method: &Method, uri: &Uri, headers: &HeaderMap, fqdn: &str) -> Verdict {
+    /// Checks the session a request to the service `fqdn` carries. One made
+    /// out to another `declaration` of it ([`Session::is_for`]) is none.
+    pub async fn check(&self, method: &Method, uri: &Uri, headers: &HeaderMap, fqdn: &str, declaration: Option<&str>) -> Verdict {
         let now = unix_now();
         let mut expired = None;
         for token in cookies(headers, COOKIE) {
             let Ok(s) = session::verify(&self.key, token) else { continue };
-            if !s.aud.eq_ignore_ascii_case(fqdn) {
+            if !s.is_for(fqdn, declaration) {
                 continue;
             }
             if s.exp > now {
@@ -146,7 +152,7 @@ impl SignIn {
                     all.clear();
                 }
             }
-            all.entry((s.sid.clone(), fqdn.to_ascii_lowercase())).or_default().clone()
+            all.entry((s.sid.clone(), fqdn.to_ascii_lowercase(), s.decl.clone())).or_default().clone()
         };
         let mut held = slot.lock().await;
         match held.as_ref() {
@@ -156,7 +162,7 @@ impl SignIn {
         }
         match self.link.renew(fqdn, token).await {
             Ok(fresh) => {
-                let s = self.accept(&fresh, fqdn).map_err(Failure::Failed)?;
+                let s = self.accept(&fresh, fqdn, s.decl.as_deref()).map_err(Failure::Failed)?;
                 *held = Some(Renewal::Renewed(fresh.clone(), s.clone()));
                 Ok((fresh, s))
             }
@@ -188,10 +194,13 @@ impl SignIn {
     }
 
     /// A token the coordinator just handed over, checked like any other.
-    fn accept(&self, token: &str, fqdn: &str) -> Result<Session, String> {
+    fn accept(&self, token: &str, fqdn: &str, declaration: Option<&str>) -> Result<Session, String> {
         let s = session::verify(&self.key, token).map_err(|e| format!("the coordinator's token: {e}"))?;
         if !s.aud.eq_ignore_ascii_case(fqdn) {
             return Err("the coordinator's token is for another service".into());
+        }
+        if !s.is_for(fqdn, declaration) {
+            return Err("the coordinator's token is for another declaration of this service than the agent passed on".into());
         }
         Ok(s)
     }
@@ -239,7 +248,7 @@ impl SignIn {
     /// keeps the token, and goes on to where it was. Only a ticket of the
     /// coordinator's shape, and only so many a minute from one caller, ever
     /// reach the coordinator.
-    pub async fn callback(&self, uri: &Uri, headers: &HeaderMap, fqdn: &str, caller: IpAddr) -> Response<Body> {
+    pub async fn callback(&self, uri: &Uri, headers: &HeaderMap, fqdn: &str, declaration: Option<&str>, caller: IpAddr) -> Response<Body> {
         let ticket = uri
             .query()
             .unwrap_or_default()
@@ -255,7 +264,7 @@ impl SignIn {
         }
         let bind = bind_of(headers).map(session::bind_hash).unwrap_or_default();
         match self.link.redeem(fqdn, ticket, &bind).await {
-            Ok((token, to)) => match self.accept(&token, fqdn) {
+            Ok((token, to)) => match self.accept(&token, fqdn, declaration) {
                 Ok(s) => {
                     tracing::info!(service = %fqdn, sub = %s.sub, "signed in");
                     let to = to.filter(|t| session::is_local_path(t)).unwrap_or_else(|| "/".into());
@@ -290,7 +299,7 @@ impl SignIn {
     /// service's own page, as the cross-site check makes sure — ends the
     /// session at the coordinator, and the browser goes on to the
     /// coordinator, which forgets its own login there too.
-    pub async fn sign_out(&self, method: &Method, headers: &HeaderMap, fqdn: &str) -> Response<Body> {
+    pub async fn sign_out(&self, method: &Method, headers: &HeaderMap, fqdn: &str, declaration: Option<&str>) -> Response<Body> {
         if *method != Method::POST {
             let mut r = Response::new(Body::from(SIGN_OUT_PAGE));
             r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
@@ -299,7 +308,7 @@ impl SignIn {
         }
         for token in cookies(headers, COOKIE) {
             let Ok(s) = session::verify(&self.key, token) else { continue };
-            if !s.aud.eq_ignore_ascii_case(fqdn) {
+            if !s.is_for(fqdn, declaration) {
                 continue;
             }
             match self.link.end(fqdn, token).await {
@@ -478,6 +487,11 @@ pub(crate) mod tests {
     pub(crate) const SEED: [u8; 32] = [5; 32];
 
     pub(crate) fn token(fqdn: &str, exp_in: i64, groups: &[&str]) -> String {
+        token_of(fqdn, None, exp_in, groups)
+    }
+
+    /// [`token`], for one declaration of the service.
+    pub(crate) fn token_of(fqdn: &str, decl: Option<&str>, exp_in: i64, groups: &[&str]) -> String {
         session::sign(
             &session::signing_key(&SEED),
             &Session {
@@ -486,6 +500,7 @@ pub(crate) mod tests {
                 email: Some("anna@example.com".into()),
                 groups: groups.iter().map(|g| (*g).to_string()).collect(),
                 aud: fqdn.into(),
+                decl: decl.map(Into::into),
                 exp: unix_now() + exp_in,
             },
         )
@@ -497,9 +512,10 @@ pub(crate) mod tests {
     }
 
     /// A stand-in agent on a socket of its own: renews any token to one
-    /// good for a minute (counting how often it was asked, renewals and
-    /// redeems alike), says a token whose session is `ended` is signed out,
-    /// redeems ticket `a` for the browser whose bind hashes to that of
+    /// good for a minute, for the same declaration (counting how often it
+    /// was asked, renewals, redeems and ends alike), says a token whose
+    /// session is `ended` is signed out, redeems ticket `a`, and `d` for the
+    /// declaration `d1`, for the browser whose bind hashes to that of
     /// `BIND`, and refuses anything else.
     pub(crate) fn fake_agent(dir: &std::path::Path) -> (Link, Arc<std::sync::atomic::AtomicUsize>) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -516,14 +532,18 @@ pub(crate) mod tests {
                     let mut line = String::new();
                     tokio::io::BufReader::new(read).read_line(&mut line).await.unwrap();
                     let request = serde_json::from_str::<TlsRequest>(line.trim_end()).unwrap();
-                    if matches!(request, TlsRequest::Renew { .. } | TlsRequest::Redeem { .. }) {
+                    if matches!(request, TlsRequest::Renew { .. } | TlsRequest::Redeem { .. } | TlsRequest::End { .. }) {
                         counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                     let answer = match request {
                         TlsRequest::Renew { token: old, .. } if old == ended_token() => TlsResponse::SignedOut,
                         TlsRequest::Renew { fqdn, token: old } if old.contains("wst1.") => {
                             tokio::time::sleep(Duration::from_millis(50)).await;
-                            TlsResponse::Session { token: token(&fqdn, 60, &["family"]), to: None }
+                            let decl = session::verify(&session::signing_key(&SEED).verifying_key(), &old).unwrap().decl;
+                            TlsResponse::Session { token: token_of(&fqdn, decl.as_deref(), 60, &["family"]), to: None }
+                        }
+                        TlsRequest::Redeem { fqdn, ticket: t, bind } if t == ticket('d') && bind == session::bind_hash(BIND) => {
+                            TlsResponse::Session { token: token_of(&fqdn, Some("d1"), 60, &["family"]), to: None }
                         }
                         TlsRequest::Redeem { fqdn, ticket: t, bind } if t == ticket('a') && bind == session::bind_hash(BIND) => {
                             TlsResponse::Session { token: token(&fqdn, 60, &["family"]), to: Some("/dashboard?x=1".into()) }
@@ -548,7 +568,7 @@ pub(crate) mod tests {
     fn ended_token() -> String {
         session::sign(
             &session::signing_key(&SEED),
-            &Session { sid: "ended".into(), sub: "x".into(), email: None, groups: vec![], aud: "jf.int.test".into(), exp: 1 },
+            &Session { sid: "ended".into(), sub: "x".into(), email: None, groups: vec![], aud: "jf.int.test".into(), decl: None, exp: 1 },
         )
     }
 
@@ -571,21 +591,21 @@ pub(crate) mod tests {
         let (link, asked) = fake_agent(dir.path());
         let si = SignIn::new(settings(), link).unwrap();
         let uri: Uri = "/x?y=1".parse().unwrap();
-        let Verdict::Allow { session, set_cookie } = si.check(&Method::GET, &uri, &with_cookie(&token("jf.int.test", 60, &["family"])), "jf.int.test").await else {
+        let Verdict::Allow { session, set_cookie } = si.check(&Method::GET, &uri, &with_cookie(&token("jf.int.test", 60, &["family"])), "jf.int.test", None).await else {
             panic!("a valid token");
         };
         assert_eq!((session.sub.as_str(), set_cookie), ("anna", None));
 
         // Another service's token, or one another key signed: off to sign in.
         let theirs = with_cookie(&token("vault.int.test", 60, &["family"]));
-        let Verdict::Deny(r) = si.check(&Method::GET, &uri, &theirs, "jf.int.test").await else { panic!("another service's") };
+        let Verdict::Deny(r) = si.check(&Method::GET, &uri, &theirs, "jf.int.test", None).await else { panic!("another service's") };
         assert_eq!(r.status(), StatusCode::FOUND);
         let location = r.headers()["location"].to_str().unwrap();
         assert!(location.starts_with("https://mesh.test/sign-in?service=jf.int.test&to=%2Fx%3Fy%3D1&bind="), "{location}");
         let bind = r.headers()["set-cookie"].to_str().unwrap().strip_prefix("__Host-wireserve-bind=").unwrap().split(';').next().unwrap();
         assert!(location.ends_with(&session::bind_hash(bind)), "the coordinator gets the bind cookie's hash, never the cookie");
         let forged = session::sign(&session::signing_key(&[6; 32]), &session::verify(&si.key, &token("jf.int.test", 60, &[])).unwrap());
-        let Verdict::Deny(r) = si.check(&Method::POST, &uri, &with_cookie(&forged), "jf.int.test").await else { panic!("forged") };
+        let Verdict::Deny(r) = si.check(&Method::POST, &uri, &with_cookie(&forged), "jf.int.test", None).await else { panic!("forged") };
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "a POST is not redirected");
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0, "nobody was asked");
     }
@@ -599,13 +619,72 @@ pub(crate) mod tests {
         let uri: Uri = "/".parse().unwrap();
         let checks = (0..10).map(|_| {
             let (si, old, uri) = (Arc::clone(&si), old.clone(), uri.clone());
-            tokio::spawn(async move { si.check(&Method::GET, &uri, &old, "jf.int.test").await })
+            tokio::spawn(async move { si.check(&Method::GET, &uri, &old, "jf.int.test", None).await })
         });
         for c in checks {
             let Verdict::Allow { set_cookie: Some(c), .. } = c.await.unwrap() else { panic!("renewed") };
             assert!(c.to_str().unwrap().starts_with("__Host-wireserve-session=wst1."));
         }
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "one renewal, shared");
+    }
+
+    #[tokio::test]
+    async fn a_token_for_another_declaration_of_the_service_is_no_sign_in() {
+        // PLAN.md M55: one a node that had the name before saw, still good
+        // or long expired; and versions of the coordinator before and after.
+        let dir = tempfile::tempdir().unwrap();
+        let (link, asked) = fake_agent(dir.path());
+        let si = SignIn::new(settings(), link).unwrap();
+        let uri: Uri = "/".parse().unwrap();
+        let cookie = |decl, exp_in| with_cookie(&token_of("jf.int.test", decl, exp_in, &["family"]));
+        for (theirs, ours) in [(Some("d1"), Some("d2")), (None, Some("d2")), (Some("d1"), None)] {
+            for exp_in in [60, -100_000] {
+                let Verdict::Deny(r) = si.check(&Method::GET, &uri, &cookie(theirs, exp_in), "jf.int.test", ours).await else {
+                    panic!("{theirs:?} let in at {ours:?}, {exp_in}");
+                };
+                assert_eq!(r.status(), StatusCode::FOUND, "off to sign in");
+            }
+            // Nor does signing out with it end the person's session.
+            si.sign_out(&Method::POST, &cookie(theirs, 60), "jf.int.test", ours).await;
+        }
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0, "nobody was asked");
+        for decl in [Some("d1"), None] {
+            for exp_in in [60, -5] {
+                let v = si.check(&Method::GET, &uri, &cookie(decl, exp_in), "jf.int.test", decl).await;
+                assert!(matches!(v, Verdict::Allow { .. }), "its own: {decl:?}, {exp_in}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_renewal_is_kept_for_its_own_declaration_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (link, asked) = fake_agent(dir.path());
+        let si = SignIn::new(settings(), link).unwrap();
+        let uri: Uri = "/".parse().unwrap();
+        for (n, decl) in [(1, "d1"), (2, "d2"), (2, "d1")] {
+            let old = with_cookie(&token_of("jf.int.test", Some(decl), -5, &["family"]));
+            let Verdict::Allow { session, .. } = si.check(&Method::GET, &uri, &old, "jf.int.test", Some(decl)).await else {
+                panic!("renewed");
+            };
+            assert_eq!(session.decl.as_deref(), Some(decl));
+            assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), n);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redeemed_token_must_be_for_the_declaration_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let (link, _) = fake_agent(dir.path());
+        let si = SignIn::new(settings(), link).unwrap();
+        let caller: IpAddr = "10.9.0.3".parse().unwrap();
+        let r = si.callback(&callback_uri(&ticket('d')), &bound(), "jf.int.test", Some("d1"), caller).await;
+        assert_eq!(r.status(), StatusCode::FOUND);
+        for ours in [Some("d2"), None] {
+            let r = si.callback(&callback_uri(&ticket('d')), &bound(), "jf.int.test", ours, caller).await;
+            assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+            assert!(r.headers().get("set-cookie").is_none());
+        }
     }
 
     fn bound() -> HeaderMap {
@@ -624,14 +703,14 @@ pub(crate) mod tests {
         let (link, asked) = fake_agent(dir.path());
         let si = SignIn::new(settings(), link).unwrap();
         let caller: IpAddr = "10.9.0.3".parse().unwrap();
-        let r = si.callback(&callback_uri(&ticket('a')), &bound(), "jf.int.test", caller).await;
+        let r = si.callback(&callback_uri(&ticket('a')), &bound(), "jf.int.test", None, caller).await;
         assert_eq!(r.status(), StatusCode::FOUND);
         assert_eq!(r.headers()["location"], "/dashboard?x=1");
         let cookie = r.headers()["set-cookie"].to_str().unwrap();
         assert!(cookie.starts_with("__Host-wireserve-session=wst1.") && cookie.contains("HttpOnly") && cookie.contains("Secure"), "{cookie}");
 
         // Brought by a browser without the bind cookie: not signed in.
-        let r = si.callback(&callback_uri(&ticket('a')), &HeaderMap::new(), "jf.int.test", caller).await;
+        let r = si.callback(&callback_uri(&ticket('a')), &HeaderMap::new(), "jf.int.test", None, caller).await;
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
         assert!(r.headers().get("set-cookie").is_none());
 
@@ -639,7 +718,7 @@ pub(crate) mod tests {
         let before = asked.load(std::sync::atomic::Ordering::SeqCst);
         for junk in ["good", "<script>", "tkt_ABC"] {
             let uri = format!("/.wireserve/callback?ticket={}", session::encode_query_value(junk)).parse().unwrap();
-            assert_eq!(si.callback(&uri, &bound(), "jf.int.test", caller).await.status(), StatusCode::BAD_REQUEST, "{junk}");
+            assert_eq!(si.callback(&uri, &bound(), "jf.int.test", None, caller).await.status(), StatusCode::BAD_REQUEST, "{junk}");
         }
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), before);
     }
@@ -651,12 +730,12 @@ pub(crate) mod tests {
         let si = SignIn::new(settings(), link).unwrap();
         let flood: IpAddr = "10.9.0.66".parse().unwrap();
         for _ in 0..CALLBACKS_PER_MIN {
-            si.callback(&callback_uri(&ticket('b')), &bound(), "jf.int.test", flood).await;
+            si.callback(&callback_uri(&ticket('b')), &bound(), "jf.int.test", None, flood).await;
         }
-        let r = si.callback(&callback_uri(&ticket('b')), &bound(), "jf.int.test", flood).await;
+        let r = si.callback(&callback_uri(&ticket('b')), &bound(), "jf.int.test", None, flood).await;
         assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), CALLBACKS_PER_MIN as usize, "the rest never reached the coordinator");
-        let r = si.callback(&callback_uri(&ticket('a')), &bound(), "jf.int.test", "10.9.0.3".parse().unwrap()).await;
+        let r = si.callback(&callback_uri(&ticket('a')), &bound(), "jf.int.test", None, "10.9.0.3".parse().unwrap()).await;
         assert_eq!(r.status(), StatusCode::FOUND, "anyone else still signs in");
     }
 
@@ -667,7 +746,7 @@ pub(crate) mod tests {
         let si = SignIn::new(settings(), link).unwrap();
         let uri: Uri = "/".parse().unwrap();
         for _ in 0..5 {
-            let Verdict::Deny(r) = si.check(&Method::GET, &uri, &with_cookie(&ended_token()), "jf.int.test").await else {
+            let Verdict::Deny(r) = si.check(&Method::GET, &uri, &with_cookie(&ended_token()), "jf.int.test", None).await else {
                 panic!("over");
             };
             assert_eq!(r.status(), StatusCode::FOUND);
@@ -689,9 +768,9 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (link, _) = fake_agent(dir.path());
         let si = SignIn::new(settings(), link).unwrap();
-        let r = si.sign_out(&Method::GET, &HeaderMap::new(), "jf.int.test").await;
+        let r = si.sign_out(&Method::GET, &HeaderMap::new(), "jf.int.test", None).await;
         assert_eq!(r.status(), StatusCode::OK, "a GET only asks");
-        let r = si.sign_out(&Method::POST, &with_cookie(&token("jf.int.test", 60, &[])), "jf.int.test").await;
+        let r = si.sign_out(&Method::POST, &with_cookie(&token("jf.int.test", 60, &[])), "jf.int.test", None).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
         assert_eq!(r.headers()["location"], "https://mesh.test/signed-out");
         assert!(r.headers()["set-cookie"].to_str().unwrap().contains("Max-Age=0"));

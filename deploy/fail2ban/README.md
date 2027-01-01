@@ -24,6 +24,10 @@ event="auth_failure" client_ip=203.0.113.9 endpoint="/register" reason="unknown_
 `reason` is one of `unknown_token`, `missing_header`, `bad_admin_token`. It
 never contains any part of the presented credential.
 
+A failed attempt over the admin API's Unix socket comes from no address. Its
+line says `via="unix socket"` and has no `client_ip`, so the filter never
+matches it.
+
 `client_ip` is the address the coordinator resolved, which is only the real
 client when `WIRESERVE_TRUST_PROXY_HEADERS=true` and the proxy sets
 `X-Forwarded-For`. **With that setting off, every line reads as the proxy's

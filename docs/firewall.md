@@ -6,7 +6,7 @@
 | --- | --- | --- | --- |
 | 443/tcp | inbound | every agent | your reverse proxy, terminating TLS |
 | 47820/tcp | none | the proxy only | plain HTTP, must not be reachable from an untrusted network |
-| 47821/tcp | none | nobody | admin listener, loopback only; the coordinator refuses to start if it is not |
+| 47821/tcp | none | nobody | admin listener, loopback unless you set a private address; the coordinator refuses to start on a public one. Gone when the admin API is [on a Unix socket](coordinator.md#the-admin-api-on-a-unix-socket) |
 | 47820/udp | inbound, optional | every agent, once per start | the reflexive responder: tells a node its NAT-mapped address; forwarded directly, not through the proxy |
 
 The coordinator is not a WireGuard peer and needs no `NET_ADMIN` and no

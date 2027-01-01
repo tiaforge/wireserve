@@ -3877,7 +3877,10 @@ async fn a_fresh_mesh_leaves_every_service_open_and_tells_only_its_owner() {
     let app = named_app();
     let [_, (home, _), (watcher, _)] = access_scenario(&app).await;
     let body = poll_caps(&app.router, &home, json!([svc("jellyfin", 443, 8096), svc("prom", 80, 9090)]), true).await;
-    assert_eq!(access_entry(&body, "jellyfin"), &json!({"name": "jellyfin", "open": true}), "{body}");
+    // With its declaration's id (PLAN.md M55), and nothing else.
+    let declaration = &access_entry(&body, "jellyfin")["declaration"];
+    assert!(declaration.as_str().is_some_and(|id| id.len() == 32), "{body}");
+    assert_eq!(access_entry(&body, "jellyfin"), &json!({"name": "jellyfin", "open": true, "declaration": declaration}), "{body}");
     assert_eq!(access_entry(&body, "prom")["open"], json!(true));
     let (_, body) = poll_full(&app.router, &watcher, json!({})).await;
     assert!(body.get("access").is_none(), "nobody else's access: {body}");

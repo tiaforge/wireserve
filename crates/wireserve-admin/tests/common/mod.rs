@@ -58,6 +58,24 @@ impl MockCoordinator {
         Self::start_with_router(admin_token, build_admin_only_router)
     }
 
+    /// Admin routes only, on a Unix socket at `path`, as a coordinator with
+    /// its admin API on one serves them.
+    pub fn start_admin_on_socket(admin_token: &str, path: &std::path::Path) -> Self {
+        let state = new_state(admin_token);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (thread_state, socket) = (state.clone(), path.to_path_buf());
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::UnixListener::bind(socket).unwrap();
+                ready_tx.send(()).unwrap();
+                axum::serve(listener, build_admin_only_router(thread_state)).await.unwrap();
+            });
+        });
+        ready_rx.recv().unwrap();
+        Self { base_url: format!("unix:{}", path.display()), state }
+    }
+
     /// `/register` only — no admin routes — modeling the real
     /// coordinator's node-facing listener in isolation.
     pub fn start_register_only(admin_token: &str) -> Self {
@@ -70,13 +88,7 @@ impl MockCoordinator {
     /// matching how short-lived test binaries commonly handle background
     /// test servers.
     fn start_with_router(admin_token: &str, router_fn: fn(MockState) -> Router) -> Self {
-        let state = MockState {
-            admin_token: admin_token.to_string(),
-            requests: Arc::new(Mutex::new(Vec::new())),
-            peers: Arc::new(Mutex::new(Vec::new())),
-            tags: Arc::new(Mutex::new(Default::default())),
-        };
-
+        let state = new_state(admin_token);
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
         let thread_state = state.clone();
         std::thread::spawn(move || {
@@ -133,6 +145,15 @@ impl MockCoordinator {
 
     pub fn set_peers(&self, peers: Vec<PeerInfo>) {
         *self.state.peers.lock().unwrap() = peers;
+    }
+}
+
+fn new_state(admin_token: &str) -> MockState {
+    MockState {
+        admin_token: admin_token.to_string(),
+        requests: Arc::new(Mutex::new(Vec::new())),
+        peers: Arc::new(Mutex::new(Vec::new())),
+        tags: Arc::new(Mutex::new(Default::default())),
     }
 }
 

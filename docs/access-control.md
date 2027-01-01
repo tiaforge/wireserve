@@ -215,6 +215,14 @@ serves it. Whoever runs a service sees its visitors' sessions — they see
 everything else those visitors send it too — and can use them there, and
 nowhere else. The cookie never reaches a backend.
 
+**A service that moves takes no sessions with it.** When its node is revoked
+or stops declaring it and another node declares the name, the sessions the
+first node saw are refused at the new one, expired or not, and everyone's
+browser is sent to sign in once more there — without the login server asking
+again while they are still signed in at the coordinator. The same happens
+when a node declares a service afresh after withdrawing it, and when a node
+rejoins, since whoever had its old key may have its visitors' sessions.
+
 **Groups stay current.** A session token is good until the person's groups
 are due again — `WIRESERVE_OIDC_REFRESH_SECS`, as for device owners. Then
 the service's node renews it through the coordinator, which asks the login

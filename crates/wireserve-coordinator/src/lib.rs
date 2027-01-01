@@ -1,4 +1,5 @@
 pub mod access;
+pub mod admin_socket;
 pub mod auth;
 pub mod bootstrap;
 pub mod client_ip;

@@ -115,6 +115,8 @@ myphone.conf` the second one is written beside it as `myphone-exit.conf`.
 - **The internet, not the exit's LAN.** Private and other non-public
   destinations are refused, so the exit never reaches around the per-service
   approval a device on a LAN needs. To reach one, [serve it](#devices-on-the-nodes-network).
+  The same goes for ports the exit forwards from its own public address, such
+  as those Docker publishes.
 - **`--dns` is required.** Without it, the phone keeps asking the café's
   resolver, at a private address the exit will not forward to.
 

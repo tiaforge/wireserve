@@ -1325,7 +1325,8 @@ what the library does and does not do on your behalf.
     the bare marker inside a labelled block. Read-modify-write runs under
     an `flock` on the file, re-validated against the path's inode after
     locking, since `atomic_write` replaces the file by rename. A rewrite
-    that changes nothing is skipped.
+    that changes nothing is skipped. (#398: a lock only root can take, and
+    no wait without an end.)
 
 77. **`deploy/e2e/run-multi-instance-test.sh`** runs the real binaries in
     an unprivileged user + network namespace — two coordinators, two
@@ -5760,7 +5761,8 @@ user is marked so. What was found and left is #373.
     - *What is left to someone with a node's public key or a live index:*
       filling that node's pool, so its phones' new addresses fall back to
       the main socket's pace until the ports go quiet; phones already
-      mapped keep theirs. Nothing can be redirected or dropped. And
+      mapped keep theirs. They can redirect or drop nothing (a relayed
+      node could, by flooding handshakes of its own: #399). And
       WireGuard's own limit, with or without a carrier: whoever is on the
       path and gets a copy of a fresh packet to the node first, from
       another address, has the endpoint until the phone's next packet.
@@ -6200,3 +6202,135 @@ checks before it changes anything.
     the instance's lock. `set-address` is a reserved service name now; a
     service already called that stays published, but can no longer be shown
     or withdrawn by name.
+
+## M55 — what the advisories of other mesh VPNs had to teach
+
+The published vulnerabilities of Tailscale and Pangolin were read for the
+kinds of mistake behind them, and the code checked for the same kinds
+(2026-12-31). The user chose which of the findings to fix (2027-01-01).
+
+397. **An exit forwards nothing the host redirects** (corrects #149).
+    `exit-mark` looks at a flow's destination in prerouting at -150, before
+    the host's own DNAT. A client that dialled the exit's public address at
+    a port Docker publishes was marked as bound for the internet, and the
+    mark opened the other firewalls for it too, all the way to the
+    container. The forward chain now drops an exit's flow with `ct status
+    dnat`, wherever it leads: where that is can't be told from the rules,
+    and a list of private ranges would miss a container with a public
+    address. Ahead of the accept for established flows, so those open from
+    before are cut. It costs an exit whose operator redirects its clients'
+    DNS to a resolver of their own; `--dns` with a service does that here.
+
+398. **A lock on the hosts file stops nothing** (corrects #76). Any local
+    user can open `/etc/hosts`, and whoever can open a file can `flock` it.
+    The agent waited for that lock in its main loop, so `flock -s
+    /etc/hosts sleep infinity` stopped polls, revocations and SIGTERM. The
+    instances now take `hosts.lock` in the state root, `0600` from the
+    moment it exists. They share it wherever they share a state root: the
+    units, and containers on one state volume. It is opened read-only,
+    which works through a named instance's read-only view of the state root;
+    creating it does not, so that unit does so in an `ExecStartPre=+`. The
+    `flock` on the hosts file stays, for agents that share only that file (a
+    container beside a unit, an older version), but is waited for one second
+    and then done without. `hosts.lock` is waited for five. With neither
+    lock the update is a failed step, tried again at the next poll, and not
+    made unlocked: under the units the file is written in place, and a
+    reader in the middle of that would write back a truncated copy. What is
+    left: while someone holds the hosts file, a container and a unit with
+    different state roots don't exclude each other. On Windows `hosts.lock`
+    is the only lock: the one in `drivers\etc` was readable by everyone, and
+    a handle that can read a file can lock it.
+    - *`/run/xtables.lock` had the same flaw.* The units made it readable by
+      everyone where iptables makes it `0600`, so any user could hold up
+      every legacy iptables call on the host.
+
+399. **What one node can make the phone relay do is bounded** (corrects
+    #374). A node that starts a handshake needs only the device's public key
+    for a valid `mac1`, and each one brought a new index: a session, and a
+    run of `nft` on the relay's only thread, under the ruleset's lock. One
+    compromised node could keep every other node's phones from being
+    served, push out their sessions (at 4096 the quietest of all went,
+    whoever's it was) and delay the poll's apply, and with it a revocation.
+    Now a node has at most 512 sessions, 4 unanswered handshakes with each
+    device, and 10 new indexes a second, 64 at once. Past a cap its own
+    quietest makes room; past the rate the handshake is dropped, as if lost,
+    and WireGuard tries again after 5 s. At 4096 in all, room is made among
+    the sessions of the node that has the most, so nodes that flood take
+    from one another; pending handshakes (#370) likewise. A phone in use
+    needs an index every two minutes and has two or three sessions, so only
+    a carrier's restart with more than 64 of a node's phones at once meets a
+    limit, and those get through on a retry.
+    - *Rules of ended sessions* went only at the next apply, never while the
+      coordinator was unreachable. Once 64 are left over, `phone-idx` is
+      rewritten in one transaction.
+    - *Still a rule pair per index* (#340). With the limits, one node costs
+      the thread about 5% at most.
+    - Measured, debug build, one node sending an initiation about every
+      0.5 ms: another node's handshakes went from all lost to all delivered
+      within 10 ms, an apply from 1.4 s to 20 ms.
+
+400. **An address is held until nobody who was told it is left** (migration
+    0031; completes #273). Its triggers held an address only if
+    `approved_at` was set, but #315 clears that and keeps the address when a
+    declaration goes past its approval. Withdrawn, denied, revoked or
+    deleted then, the address was free at once, although phones exported
+    while it was approved still sent it to that node. Now `approved_ports`
+    counts as well: it is set with every approval, kept while the service
+    waits, and cleared only by a denial, in the statement that also takes
+    the address. And a node that takes its held address back ends the hold
+    only once that service is approved; before, it could declare one nobody
+    approved, withdraw it and so free the address. Releases from before the
+    migration aren't known: phones exported before then need a `device
+    refresh` if a service went that way.
+
+401. **A session is for one declaration of a service, not for its name**
+    (migration 0032; completes #307). Tokens named only the service, so once
+    another node declared the name, the tokens its former node had seen in
+    its visitors' cookies were taken there, and renewed however old they
+    were. Each `services` row now has a random id, made with the row, kept
+    while it lives, and replaced when the node is issued a new join token,
+    as whoever had its old key may have the tokens. Tokens (`decl`) and
+    tickets carry it, and `ServiceAccess.declaration` tells it to the
+    service's own node alone. The terminator sends a token for another id to
+    sign in, asking nobody; renew, redeem and end answer 410, and the
+    person's session goes on. An open WebSocket is rechecked against the
+    current id. Tokens from before have no id, so everyone signs in once
+    more. Missing equals missing, so an older coordinator still works with a
+    new terminator. A node's agent and terminator upgrade together: an older
+    agent drops the id, and sign-ins there fail until it is upgraded.
+    Withdrawing and declaring again is a new declaration too.
+
+## M56 — the admin API on a Unix socket
+
+Where the coordinator runs in a container and something on the host
+administers it, the admin port had to be on a private address of a network
+the two share. Decided with the user (2027-01-01): it can listen on a Unix
+socket instead, opt-in.
+
+402. **A socket in place of the port, never beside it.**
+    `WIRESERVE_ADMIN_LISTEN_ADDR=unix:/absolute/path`, and the same form as
+    `wireserve-admin`'s coordinator URL. One setting and one listener, so a
+    socket takes the admin API off the network for good. The default and TCP
+    stay as they were. The token is still asked for: a container with the
+    same user id and the directory mounted could open the socket too.
+
+    It is `0600` and the coordinator user's. The mode is set between `bind`
+    and `listen`, and until `listen` the kernel refuses every connection, so
+    nobody can use it under a looser one; the umask is the whole process's,
+    and changing it would race. The directory is the operator's, neither
+    made nor changed. A socket nobody answers on is replaced at the start.
+    One that answers, one that can't be tried and anything that is no socket
+    stop the start, and nothing but a dead socket is ever deleted. A clean
+    stop removes the file while its listener is still open, if it is still
+    the same inode.
+
+    A request over it comes from no address: a failed one counts towards the
+    global budget, and so the delay, but on no address's account, and its
+    log line has no `client_ip`. A word in its place would not do:
+    fail2ban's `<HOST>` matches names and bans what they resolve to.
+
+    Beside a coordinator, `wireserve-admin` with no URL given goes by
+    `WIRESERVE_ADMIN_LISTEN_ADDR` itself, so the image no longer sets
+    `WIRESERVE_COORDINATOR_URL`. `install --reconfigure` keeps a socket it
+    finds and never asks about it. The unit is unchanged: its state
+    directory works, and a `RuntimeDirectory=` drop-in gives one under /run.

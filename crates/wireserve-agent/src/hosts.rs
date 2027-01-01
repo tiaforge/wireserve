@@ -140,7 +140,7 @@ pub fn sync(
     services: &[ServiceInfo],
     naming: Naming<'_>,
 ) -> std::io::Result<()> {
-    crate::platform::fs::lock_for_update(path, || {
+    crate::platform::fs::lock_for_update(&lock_dir(path), path, || {
         let existing = read_existing(path)?;
         let updated = replace_managed_block(&existing, label, services, naming);
         if updated == existing {
@@ -153,6 +153,21 @@ pub fn sync(
         tracing::info!(path = %path.display(), services = ?names, "hosts-file block rewritten");
         Ok(())
     })
+}
+
+/// Where the lock file the instances share is (PLAN.md M55): the state root.
+#[cfg(not(test))]
+fn lock_dir(_hosts: &Path) -> std::path::PathBuf {
+    crate::platform::paths::state_root()
+}
+
+/// Beside the test's own hosts file: the state root is the machine's, and
+/// moves while another test has `WIRESERVE_STATE_ROOT` set. In a directory
+/// that is there, as taking the lock makes it on Windows, and a test may
+/// need it missing.
+#[cfg(test)]
+fn lock_dir(hosts: &Path) -> std::path::PathBuf {
+    hosts.ancestors().skip(1).find(|d| d.is_dir()).unwrap().to_path_buf()
 }
 
 /// Reads the current hosts file. A missing file is treated as empty (the
@@ -177,7 +192,7 @@ fn read_existing(path: &Path) -> std::io::Result<String> {
 /// implementation was only doing the first two). A no-op if the markers
 /// aren't present.
 pub fn remove_block(path: &Path, label: Option<&str>) -> std::io::Result<()> {
-    crate::platform::fs::lock_for_update(path, || {
+    crate::platform::fs::lock_for_update(&lock_dir(path), path, || {
         let existing = read_existing(path)?;
         let Some(stripped) = strip_managed_block(&existing, label) else {
             return Ok(());
@@ -489,6 +504,9 @@ mod tests {
                     for round in 0..50 {
                         let ip = format!("10.{i}.0.{}", round % 250 + 1);
                         sync(path, Some(label), &[svc(label, &ip)], Naming::default()).unwrap();
+                        // Agents poll seconds apart. Without a pause one
+                        // writer could keep the others out past their wait.
+                        std::thread::sleep(std::time::Duration::from_millis(2));
                     }
                 });
             }
