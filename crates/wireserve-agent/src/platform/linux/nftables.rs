@@ -11,7 +11,7 @@ use nftables::expr::{
     BinaryOperation, CTDir, Expression, Fib, FibFlag, FibResult, Meta, MetaKey, NamedExpression, Payload, PayloadBase, PayloadField,
     PayloadRaw, Prefix, Range, SetItem, CT,
 };
-use nftables::schema::{Chain, NfCmd, NfListObject, NfObject, Nftables, Rule, Table};
+use nftables::schema::{Chain, FlushObject, NfCmd, NfListObject, NfObject, Nftables, Rule, Table};
 use nftables::stmt::{Accept, Drop, JumpTarget, Limit, Mangle, Match, NATFamily, Operator, Reject, RejectType, Statement, TProxy, NAT};
 use nftables::types::{NfChainPolicy, NfChainType, NfFamily, NfHook};
 use wireserve_types::{FirewallBackend, Forwarding, PhoneRelayRules, PortMap, ReflexiveRules, Proto, RelayForward, ServiceRule, Sources};
@@ -125,12 +125,21 @@ pub struct PhoneDivert {
     state: Mutex<DivertState>,
 }
 
+/// How many indexes no longer live may keep their rules until the next
+/// apply. Past it `phone-idx` is rewritten at once: a flood of new indexes
+/// would otherwise make each later rule, and each packet that walks the
+/// chain, dearer (PLAN.md M55).
+const MAX_STALE: usize = 64;
+
 #[derive(Default)]
 struct DivertState {
     indexes: std::collections::BTreeSet<u32>,
     /// The table the last apply wrote phone rules into, and their divert
     /// port; `None` while this node relays no phones.
     active: Option<(String, u16)>,
+    /// How many indexes were dropped since the last apply, or the last time
+    /// `phone-idx` was rewritten: their rules are still there.
+    stale: usize,
 }
 
 impl PhoneDivert {
@@ -147,9 +156,10 @@ impl PhoneDivert {
         match self.nft.apply(&batch) {
             Ok(()) => {
                 if let Some(applied) = last.as_mut() {
-                    let mut all = applied.objects.to_vec();
-                    all.extend(objects);
-                    applied.objects = all.into();
+                    // In place: the batch is this process's own, and a
+                    // copy of it for each index would cost more the more
+                    // there are.
+                    applied.objects.to_mut().extend(objects);
                 }
             }
             // The next apply writes it with the rest.
@@ -158,11 +168,35 @@ impl PhoneDivert {
     }
 
     /// Keeps only `live`: an index no longer listed is left out of the
-    /// next apply. Until then its packets still reach the sorter, which
-    /// hands them back to the kernel.
+    /// next apply, or once [`MAX_STALE`] of them are, if that is sooner.
+    /// Until then its packets still reach the sorter, which hands them back
+    /// to the kernel.
     pub fn retain(&self, live: &[u32]) {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let live: std::collections::BTreeSet<u32> = live.iter().copied().collect();
+        let before = state.indexes.len();
         state.indexes.retain(|i| live.contains(i));
+        state.stale += before - state.indexes.len();
+        if state.stale < MAX_STALE {
+            return;
+        }
+        let Some((table, divert_port)) = state.active.clone() else { return };
+        // In one transaction, so no live session is without its rules.
+        let rules: Vec<_> = state.indexes.iter().flat_map(|index| phone_index_rules(&table, divert_port, *index)).collect();
+        let mut objects = vec![flush_chain(&table, PHONE_IDX_CHAIN)];
+        objects.extend(rules.iter().cloned());
+        match self.nft.apply(&Nftables { objects: objects.into() }) {
+            Ok(()) => {
+                state.stale = 0;
+                if let Some(applied) = last.as_mut() {
+                    let all = applied.objects.to_mut();
+                    all.retain(|o| !matches!(o, NfObject::CmdObject(NfCmd::Add(NfListObject::Rule(r))) if r.chain == PHONE_IDX_CHAIN));
+                    all.extend(rules);
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "could not take the rules of ended phone sessions out at once"),
+        }
     }
 
     /// The indexes diverted now.
@@ -830,6 +864,15 @@ fn regular_chain(table: &str, name: &'static str) -> NfObject<'static> {
     })))
 }
 
+fn flush_chain(table: &str, name: &'static str) -> NfObject<'static> {
+    NfObject::CmdObject(NfCmd::Flush(FlushObject::Chain(Chain {
+        family: NfFamily::INet,
+        table: Cow::Owned(table.to_string()),
+        name: name.into(),
+        ..Chain::default()
+    })))
+}
+
 fn rule(table: &str, chain: &'static str, expr: Vec<Statement<'static>>) -> NfObject<'static> {
     NfObject::CmdObject(NfCmd::Add(NfListObject::Rule(Rule {
         family: NfFamily::INet,
@@ -1317,6 +1360,7 @@ impl FirewallBackend for NftablesBackend {
                     .as_ref()
                     .filter(|_| forwarding.relay_self.is_some())
                     .map(|p| (table_name(&self.ifname), p.divert_port));
+                state.stale = 0;
                 *last = Some(batch);
                 Ok(())
             }
@@ -2082,6 +2126,35 @@ mod tests {
         }
         let guard = format!("iifname \"eth0\" meta nfproto ipv4 ct mark & 0x{:08x} == 0x00000000 drop", SERVICE_MARK | EXIT_MARK);
         assert!(lines.contains(&guard), "missing `{guard}` in:\n{listing}");
+    }
+
+    /// What a flood leaves behind: indexes replaced again and again do not
+    /// pile up as rules, neither in the kernel nor in the batch a restore
+    /// replays, while the live one stays diverted throughout.
+    #[test]
+    fn kernel_replaced_phone_indexes_do_not_pile_up_as_rules() {
+        if !crate::platform::linux::netns::reexec("platform::linux::nftables::tests::kernel_replaced_phone_indexes_do_not_pile_up_as_rules") {
+            return;
+        }
+        let mut fw = NftablesBackend::new("wg0").unwrap();
+        fw.apply(&[], &Forwarding { phone_relay: Some(phones(vec![])), ..fwd(&[]) }).unwrap();
+        let divert = fw.phone_divert();
+        let listed = || {
+            let out = std::process::Command::new("nft").args(["list", "chain", "inet", "wireserve.wg0", "phone-idx"]).output().unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        divert.add(0x0102_0304);
+        for i in 0..300 {
+            divert.add(1000 + i);
+            divert.retain(&[1000 + i, 0x0102_0304]);
+            let rules = listed();
+            assert_eq!(rules.matches("0x4030201 tproxy").count(), 2, "the live session's two rules:\n{rules}");
+            assert!(rules.matches("tproxy").count() <= 2 * (MAX_STALE + 2), "after {i}:\n{rules}");
+        }
+        assert_eq!(divert.indexes(), vec![1299, 0x0102_0304]);
+        let before = listed();
+        assert!(restore(&fw.nft, &fw.last_applied()).unwrap());
+        assert_eq!(normalised_lines(&listed()), normalised_lines(&before), "a restore puts back the same");
     }
 
     /// The reflexive probe's rule (PLAN.md M50) is accepted by a real

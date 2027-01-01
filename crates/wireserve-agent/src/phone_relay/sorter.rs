@@ -44,21 +44,46 @@ use super::packet::{mac1_key, mac1_matches, Message};
 /// reject-after-time, after which neither end uses its keys any more.
 pub const SESSION_LIFETIME: Duration = Duration::from_secs(180);
 
-/// The most sessions kept at once. Past it the one quiet the longest makes
-/// room. Only a handshake the node answered becomes a session, so a flood
-/// of handshakes with a valid `mac1` (a node's public key is enough to make
-/// one) never gets this far.
+/// The most sessions kept at once. Past it the quietest of the node with the
+/// most makes room, so nodes that flood take from one another and not from
+/// one with few (PLAN.md M55). Only a handshake the node answered or
+/// started becomes a session, so a flood of phones' handshakes with a valid
+/// `mac1` (a node's public key is enough to make one) never gets this far.
 pub const MAX_SESSIONS: usize = 4096;
+
+/// The most sessions one node has at once. Past it its own quietest makes
+/// room. A phone in use has two or three to a node: a new one every two
+/// minutes, each kept [`SESSION_LIFETIME`] after its last packet. The
+/// quietest are the ones a later one replaced, so a node with a few hundred
+/// phones in use at once loses none of theirs.
+pub const MAX_SESSIONS_PER_NODE: usize = 512;
+
+/// The most handshakes a node has started with one device and not had
+/// answered. Its WireGuard sends one every [`PENDING_LIFETIME`], with a new
+/// index, and takes an answer to the latest alone; past this its oldest to
+/// that device makes room.
+pub const MAX_UNANSWERED: usize = 4;
+
+/// How fast one node can have new indexes diverted: each is a run of `nft`
+/// on the relay's only thread, a few milliseconds (PLAN.md M55). One every
+/// [`INDEX_EVERY`], and [`INDEX_BURST`] at once after a quiet while. A phone
+/// in use needs one every two minutes. After a restart of the carrier, when
+/// every phone comes back at once, those past the burst get through on a
+/// retry, [`PENDING_LIFETIME`] later: 50 more each time.
+pub const INDEX_EVERY: Duration = Duration::from_millis(100);
+pub const INDEX_BURST: u32 = 64;
 
 /// How long a handshake waits for the node to accept it: WireGuard's
 /// rekey-timeout, after which the initiator gives up on it and sends a new
 /// one, with a new index.
 pub const PENDING_LIFETIME: Duration = Duration::from_secs(5);
 
-/// The most handshakes pending at once. Past it the oldest makes room. The
-/// firewall lets initiations through at 200 a second, 400 at once (PLAN.md
-/// #338), so at most 1400 arrive within [`PENDING_LIFETIME`]: a flood at
-/// that rate ages out before it can push out a handshake still waiting.
+/// The most handshakes pending at once. Past it the oldest of the node with
+/// the most makes room. The firewall lets initiations through at 200 a
+/// second, 400 at once (PLAN.md #338), so at most 1400 arrive within
+/// [`PENDING_LIFETIME`]: a flood at that rate ages out before it can push
+/// out a handshake still waiting. Answers to a node's own handshake have no
+/// such limit, and a flood of them pushes out that node's (PLAN.md M55).
 pub const MAX_PENDING: usize = 2048;
 
 /// The most handshakes pending from one address to one node. A phone sends
@@ -167,8 +192,9 @@ pub struct Sorter {
     by_node_index: HashMap<u32, u64>,
     by_phone_index: HashMap<(SocketAddrV4, u32), u64>,
     pending: HashMap<(SocketAddrV4, u32), Pending>,
-    /// The pending handshakes, oldest first.
-    pending_order: BTreeMap<u64, (SocketAddrV4, u32)>,
+    /// The pending handshakes of each node, by the phone's index, oldest
+    /// first. No node is listed without one.
+    pending_order: HashMap<SocketAddrV4, BTreeMap<u64, u32>>,
     /// The pending handshakes from each address to each node, by the
     /// phone's index, oldest first.
     pending_by_phone: HashMap<(SocketAddrV4, SocketAddrV4), Vec<u32>>,
@@ -177,6 +203,9 @@ pub struct Sorter {
     devices_seen: HashMap<[u8; 32], (SocketAddrV4, SocketAddrV4, Instant)>,
     /// Node indexes learned since the last [`Sorter::take_new_indexes`].
     new_indexes: Vec<u32>,
+    /// When each node that had an index diverted may have a whole
+    /// [`INDEX_BURST`] again: [`INDEX_EVERY`] later for each it had.
+    burst_again: HashMap<SocketAddrV4, Instant>,
     /// How many ports each node's pool has: none until the carrier has
     /// them open and its firewall lets the nodes answer there.
     pool: usize,
@@ -203,6 +232,7 @@ impl Sorter {
             for key in gone {
                 self.remove_pending(key);
             }
+            self.burst_again.retain(|node, _| kept.contains(node));
             self.ports.retain(|(node, _), _| kept.contains(node));
             self.port_of.retain(|(node, _, _), _| kept.contains(node));
         }
@@ -340,6 +370,9 @@ impl Sorter {
                     // the next one picks another index.
                     return Action::Drop;
                 }
+                if !self.may_learn(now, node) {
+                    return Action::Drop;
+                }
                 let p = self.remove_pending(key).expect("pending just seen");
                 // Its `mac1` names the device that started it.
                 let device = self.devices.iter().find(|(_, k)| mac1_matches(packet, k)).map(|(pk, _)| *pk);
@@ -347,9 +380,8 @@ impl Sorter {
                 // from: that port's address.
                 let (phone, local) = self.vouched(node, on, device).unwrap_or((p.phone, p.local));
                 let id = self.insert(Session { node, phone, local, node_index: sender, phone_index: Some(receiver), device, seen: now });
-                self.by_node_index.insert(sender, id);
                 self.by_phone_index.insert(key, id);
-                self.new_indexes.push(sender);
+                self.learn(now, node, sender, id);
                 if let Some(pk) = device {
                     self.devices_seen.insert(pk, (phone, local, now));
                 }
@@ -357,6 +389,10 @@ impl Sorter {
             }
             // The node starting a handshake with a device, by its key.
             Some(Message::Initiation { sender }) => {
+                // First, so that a flood costs not even the `mac1`s.
+                if !self.may_learn(now, node) {
+                    return Action::Drop;
+                }
                 let Some(pk) = self.devices.iter().find(|(_, key)| mac1_matches(packet, key)).map(|(pk, _)| *pk) else {
                     return Action::Drop;
                 };
@@ -386,8 +422,7 @@ impl Sorter {
                     self.devices_seen.insert(pk, (phone, local, now));
                 }
                 let id = self.insert(Session { node, phone, local, node_index: sender, phone_index: None, device: Some(pk), seen: now });
-                self.by_node_index.insert(sender, id);
-                self.new_indexes.push(sender);
+                self.learn(now, node, sender, id);
                 Action::ToPhone { phone, from: local }
             }
             Some(message @ (Message::CookieReply { receiver } | Message::Data { receiver })) => {
@@ -527,16 +562,57 @@ impl Sorter {
         self.by_phone_index.contains_key(&(node, phone_index)) || self.pending.contains_key(&(node, phone_index))
     }
 
+    /// Whether `node` may have another index diverted now (PLAN.md M55).
+    /// A handshake refused here is one lost on the way: WireGuard tries
+    /// again in [`PENDING_LIFETIME`].
+    fn may_learn(&self, now: Instant, node: SocketAddrV4) -> bool {
+        self.burst_again.get(&node).is_none_or(|at| at.saturating_duration_since(now) <= INDEX_EVERY * (INDEX_BURST - 1))
+    }
+
+    /// `node` chose `index` for the session `id`: to be diverted, and
+    /// counted against what it [may](Sorter::may_learn).
+    fn learn(&mut self, now: Instant, node: SocketAddrV4, index: u32, id: u64) {
+        let at = self.burst_again.entry(node).or_insert(now);
+        *at = (*at).max(now) + INDEX_EVERY;
+        self.by_node_index.insert(index, id);
+        self.new_indexes.push(index);
+    }
+
+    /// Adds a session, making room first: among the node's unanswered
+    /// handshakes with that device, then among the node's own sessions, and
+    /// only then among those of the node that has the most.
     fn insert(&mut self, session: Session) -> u64 {
+        let node = session.node;
+        if session.phone_index.is_none() {
+            let device = session.device;
+            self.make_room(MAX_UNANSWERED, |s| s.node == node && s.device == device && s.phone_index.is_none());
+        }
+        self.make_room(MAX_SESSIONS_PER_NODE, |s| s.node == node);
         if self.sessions.len() >= MAX_SESSIONS {
-            if let Some(quietest) = self.sessions.iter().min_by_key(|(_, s)| s.seen).map(|(id, _)| *id) {
-                self.remove(quietest);
+            let mut held: HashMap<SocketAddrV4, usize> = HashMap::new();
+            for s in self.sessions.values() {
+                *held.entry(s.node).or_default() += 1;
+            }
+            // Among equals the one adding, so it takes from no other.
+            if let Some(most) = held.into_iter().max_by_key(|(n, count)| (*count, *n == node)).map(|(n, _)| n) {
+                self.make_room(1, |s| s.node == most);
             }
         }
         let id = self.next_id;
         self.next_id += 1;
         self.sessions.insert(id, session);
         id
+    }
+
+    /// Removes the quietest of the sessions `among` picks if there are
+    /// `max` of them.
+    fn make_room(&mut self, max: usize, among: impl Fn(&Session) -> bool) {
+        let picked = || self.sessions.iter().filter(|(_, s)| among(s));
+        if picked().count() >= max {
+            if let Some(quietest) = picked().min_by_key(|(id, s)| (s.seen, **id)).map(|(id, _)| *id) {
+                self.remove(quietest);
+            }
+        }
     }
 
     fn remove(&mut self, id: u64) {
@@ -549,8 +625,8 @@ impl Sorter {
     }
 
     /// Notes a pending handshake, making room first: among that phone's
-    /// own to that node, then among all. Only pending handshakes ever make
-    /// room for one, never a session.
+    /// own to that node, then among those of the node with the most. Only
+    /// pending handshakes ever make room for one, never a session.
     fn add_pending(&mut self, key: (SocketAddrV4, u32), mut pending: Pending) {
         let (node, index) = key;
         let oldest_of_phone = self
@@ -562,20 +638,26 @@ impl Sorter {
             self.remove_pending((node, oldest));
         }
         if self.pending.len() >= MAX_PENDING {
-            if let Some(oldest) = self.pending_order.values().next().copied() {
+            let most = self.pending_order.iter().max_by_key(|(n, waiting)| (waiting.len(), **n == node));
+            if let Some(oldest) = most.and_then(|(n, waiting)| Some((*n, *waiting.values().next()?))) {
                 self.remove_pending(oldest);
             }
         }
         pending.seq = self.next_id;
         self.next_id += 1;
-        self.pending_order.insert(pending.seq, key);
+        self.pending_order.entry(node).or_default().insert(pending.seq, index);
         self.pending_by_phone.entry((node, pending.phone)).or_default().push(index);
         self.pending.insert(key, pending);
     }
 
     fn remove_pending(&mut self, key: (SocketAddrV4, u32)) -> Option<Pending> {
         let p = self.pending.remove(&key)?;
-        self.pending_order.remove(&p.seq);
+        if let Some(waiting) = self.pending_order.get_mut(&key.0) {
+            waiting.remove(&p.seq);
+            if waiting.is_empty() {
+                self.pending_order.remove(&key.0);
+            }
+        }
         let by_phone = (key.0, p.phone);
         if let Some(indexes) = self.pending_by_phone.get_mut(&by_phone) {
             indexes.retain(|i| *i != key.1);
@@ -590,8 +672,8 @@ impl Sorter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::phone_relay::packet::tests::{answer, data, initiation, seal_mac1, End};
-    use crate::phone_relay::packet::{Message, COOKIE_REPLY_LEN, DATA_MIN_LEN, INITIATION_LEN, RESPONSE_LEN};
+    use crate::phone_relay::packet::tests::{answer, data, forged_initiation, forged_response, initiation, End};
+    use crate::phone_relay::packet::{Message, COOKIE_REPLY_LEN, DATA_MIN_LEN};
     use defguard_boringtun::noise::{Tunn, TunnResult};
     use std::net::Ipv4Addr;
 
@@ -607,26 +689,6 @@ mod tests {
 
     fn a(s: &str) -> SocketAddrV4 {
         s.parse().unwrap()
-    }
-
-    /// An initiation for the node with public key `node`, as anyone who
-    /// knows that key can make one: a valid `mac1`, nothing else real.
-    fn forged_initiation(sender: u32, node: &[u8; 32]) -> Vec<u8> {
-        let mut p = vec![0u8; INITIATION_LEN];
-        p[0] = 1;
-        p[4..8].copy_from_slice(&sender.to_le_bytes());
-        seal_mac1(&mut p, &mac1_key(node));
-        p
-    }
-
-    /// A response to `initiator`'s handshake, made the same way.
-    fn forged_response(sender: u32, receiver: u32, initiator: &[u8; 32]) -> Vec<u8> {
-        let mut p = vec![0u8; RESPONSE_LEN];
-        p[0] = 2;
-        p[4..8].copy_from_slice(&sender.to_le_bytes());
-        p[8..12].copy_from_slice(&receiver.to_le_bytes());
-        seal_mac1(&mut p, &mac1_key(initiator));
-        p
     }
 
     /// A data packet (or with `kind` 3, a cookie reply) for `receiver`.
@@ -1078,22 +1140,136 @@ mod tests {
         assert_eq!(w.node_sends(MINIPC, &data(&mut n)), AT_PHONE);
     }
 
+    /// One more than a node may keep, as fast as it may: its own quietest
+    /// makes room, and never another node's, though that one is quieter.
     #[test]
-    fn a_flood_of_answered_handshakes_pushes_out_only_the_quietest_session() {
+    fn a_flood_of_answered_handshakes_pushes_out_only_that_nodes_quietest_session() {
         let mut w = World::new();
-        let minipc = End::new(2);
-        let (mut p, _n) = w.handshake(MINIPC, &minipc, 1);
-        // A first session, then MAX_SESSIONS more the node answered, each
-        // one newer.
-        for i in 0..MAX_SESSIONS {
-            w.now += Duration::from_millis(1);
-            let i = u32::try_from(i).unwrap();
+        let (minipc, nas) = (End::new(2), End::new(3));
+        let (mut p_nas, mut n_nas) = w.handshake(NAS, &nas, 1);
+        w.now += INDEX_EVERY;
+        let (mut p, _n) = w.handshake(MINIPC, &minipc, 2);
+        for i in 0..u32::try_from(MAX_SESSIONS_PER_NODE).unwrap() {
+            w.now += INDEX_EVERY;
             assert_eq!(w.phone_sends(&forged_initiation(1000 + i, &minipc.public)), Action::ToNode(a(MINIPC), Via::Main));
             assert_eq!(w.node_sends(MINIPC, &forged_response(1_000_000 + i, 1000 + i, &w.phone.public)), AT_PHONE);
         }
+        assert_eq!(w.phone_sends(&data(&mut p)), Action::ToKernel, "the node's own quietest made room");
+        assert_eq!(w.sorter.len(), MAX_SESSIONS_PER_NODE + 1);
+        assert_eq!(w.sorter.node_indexes().len(), MAX_SESSIONS_PER_NODE + 1, "and took its index with it");
+        assert_eq!(w.phone_sends(&data(&mut p_nas)), Action::ToNode(a(NAS), Via::Main), "the other node's stays");
+        assert_eq!(w.node_sends(NAS, &data(&mut n_nas)), AT_PHONE);
+    }
+
+    /// Ten nodes that each keep all they may are more than the carrier
+    /// keeps in all. They take from one another, not from a node with few.
+    #[test]
+    fn many_flooding_nodes_together_stay_bounded_and_push_out_no_quiet_nodes_session() {
+        let mut w = World::new();
+        let nas = End::new(3);
+        let flooders: Vec<(SocketAddrV4, [u8; 32])> =
+            (10..20u8).map(|i| (SocketAddrV4::new(Ipv4Addr::new(10, 1, 1, i), 51820), End::new(i).public)).collect();
+        let nodes: Vec<_> = flooders.iter().copied().chain([(a(NAS), nas.public)]).collect();
+        w.sorter.set_peers(&nodes, &[w.phone.public]);
+        let (mut p, mut n) = w.handshake(NAS, &nas, 1);
+        let mut index = 1000;
+        for _ in 0..=MAX_SESSIONS_PER_NODE {
+            w.now += INDEX_EVERY;
+            for (addr, public) in &flooders {
+                index += 1;
+                assert_eq!(w.phone_sends(&forged_initiation(index, public)), Action::ToNode(*addr, Via::Main));
+                let answer = forged_response(1_000_000 + index, index, &w.phone.public);
+                assert_eq!(w.sorter.from_node(w.now, *addr, Via::Main, &answer), AT_PHONE);
+            }
+        }
         assert_eq!(w.sorter.len(), MAX_SESSIONS);
-        assert_eq!(w.phone_sends(&data(&mut p)), Action::ToKernel, "the oldest made room");
-        assert_eq!(w.sorter.node_indexes().len(), MAX_SESSIONS, "and took its index with it");
+        assert_eq!(w.phone_sends(&data(&mut p)), Action::ToNode(a(NAS), Via::Main));
+        assert_eq!(w.node_sends(NAS, &data(&mut n)), AT_PHONE);
+    }
+
+    /// A node needs only a device's public key to start a handshake with
+    /// it. However many it starts, another node's session stays, few
+    /// indexes are diverted, and another node's own handshake, started in
+    /// the middle of it, is answered.
+    #[test]
+    fn a_node_that_floods_its_own_handshakes_costs_other_nodes_nothing() {
+        let mut w = World::new();
+        let (minipc, nas) = (End::new(2), End::new(3));
+        let (mut p, mut n) = w.handshake(NAS, &nas, 1);
+        w.handshake(MINIPC, &minipc, 2);
+        let _ = w.sorter.take_new_indexes();
+        // Ten seconds of it: twice what the carrier keeps in all.
+        let (seconds, each) = (10, 1000);
+        let mut learned = 0;
+        let mut rekeyed = None;
+        for i in 0..seconds * each {
+            w.now += Duration::from_secs(1) / each;
+            w.node_sends(MINIPC, &forged_initiation(1000 + i, &w.phone.public));
+            learned += w.sorter.take_new_indexes().len();
+            if i == seconds * each / 2 {
+                let mut n = nas.tunnel_to(&w.phone, 300);
+                let mut p = w.phone.tunnel_to(&nas, 400);
+                let init = initiation(&mut n);
+                assert_eq!(w.node_sends(NAS, &init), AT_PHONE);
+                assert_eq!(w.sorter.take_new_indexes(), vec![sender(&init)], "diverted at once");
+                let resp = answer(&mut p, &init).unwrap();
+                rekeyed = Some((p, n, resp));
+            }
+        }
+        let allowed = INDEX_BURST + seconds * 1000 / u32::try_from(INDEX_EVERY.as_millis()).unwrap();
+        assert!(learned <= usize::try_from(allowed).unwrap(), "{learned} indexes diverted, {allowed} allowed");
+        assert_eq!(w.sorter.len(), 3 + MAX_UNANSWERED, "the two sessions, the handshake and what the flood keeps");
+        assert_eq!(w.phone_sends(&data(&mut p)), Action::ToNode(a(NAS), Via::Main));
+        assert_eq!(w.node_sends(NAS, &data(&mut n)), AT_PHONE);
+        let (mut p, mut n, resp) = rekeyed.unwrap();
+        assert_eq!(w.phone_sends(&resp), Action::ToNode(a(NAS), Via::Main));
+        let keepalive = answer(&mut n, &resp).unwrap();
+        assert_eq!(w.node_sends(NAS, &keepalive), AT_PHONE);
+        assert_eq!(w.phone_sends(&data(&mut p)), Action::ToNode(a(NAS), Via::Main));
+    }
+
+    /// WireGuard tries for 90 s, every five seconds, with a new index each
+    /// time: every try goes on, and the phone can answer the last.
+    #[test]
+    fn a_nodes_retries_all_go_on_and_the_last_is_answered() {
+        let mut w = World::new();
+        let minipc = End::new(2);
+        let _ = w.handshake(MINIPC, &minipc, 1);
+        let mut last = None;
+        for i in 0..18 {
+            w.now += PENDING_LIFETIME;
+            w.sorter.expire(w.now);
+            let mut n = minipc.tunnel_to(&w.phone, 300 + i);
+            let init = initiation(&mut n);
+            assert_eq!(w.node_sends(MINIPC, &init), AT_PHONE, "try {i}");
+            last = Some((n, init));
+        }
+        assert_eq!(w.sorter.len(), 1 + MAX_UNANSWERED, "the older tries made room");
+        let (mut n, init) = last.unwrap();
+        let mut p = w.phone.tunnel_to(&minipc, 400);
+        let resp = answer(&mut p, &init).unwrap();
+        assert_eq!(w.phone_sends(&resp), Action::ToNode(a(MINIPC), Via::Main));
+        let keepalive = answer(&mut n, &resp).unwrap();
+        assert_eq!(w.node_sends(MINIPC, &keepalive), AT_PHONE);
+        assert_eq!(w.phone_sends(&data(&mut p)), Action::ToNode(a(MINIPC), Via::Main));
+    }
+
+    /// The firewall limits initiations, not answers to a node's handshake,
+    /// which whoever knows its index can make up: they push out only what
+    /// waits for the same node.
+    #[test]
+    fn a_flood_of_answers_to_one_node_pushes_out_no_other_nodes_handshake() {
+        let mut w = World::new();
+        let (minipc, nas) = (End::new(2), End::new(3));
+        let _ = w.handshake(MINIPC, &minipc, 1);
+        assert_eq!(w.node_sends(MINIPC, &forged_initiation(300, &w.phone.public)), AT_PHONE);
+        assert_eq!(w.phone_sends(&forged_initiation(70, &nas.public)), Action::ToNode(a(NAS), Via::Main));
+        for i in 0..=u32::try_from(MAX_PENDING).unwrap() {
+            let from = SocketAddrV4::new(Ipv4Addr::from(0x0a00_0000 + i), 40000);
+            assert_eq!(w.sorter.from_phone(w.now, from, a(LOCAL), &forged_response(1000 + i, 300, &minipc.public)), Action::ToNode(a(MINIPC), Via::Main));
+        }
+        assert_eq!(w.sorter.pending(), MAX_PENDING);
+        assert_eq!(w.node_sends(NAS, &forged_response(9000, 70, &w.phone.public)), AT_PHONE);
     }
 
     // ---- with a port of its own: the node's WireGuard says where it is ----
